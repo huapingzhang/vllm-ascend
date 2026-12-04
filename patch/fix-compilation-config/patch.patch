@@ -1,0 +1,127 @@
+diff --git a/tests/ut/test_platform.py b/tests/ut/test_platform.py
+index 2a2d6b9ba..2f972e146 100644
+--- a/tests/ut/test_platform.py
++++ b/tests/ut/test_platform.py
+@@ -17,6 +17,7 @@ from vllm_ascend.device.hardware_profile import get_hardware_profile
+ from vllm_ascend.platform import (
+     NPUPlatform,
+     _setup_compile_backend,
++    _setup_worker_and_scheduler,
+     _validate_draft_decode_context_parallel_config,
+     _validate_eplb_config,
+     _validate_parallel_config,
+@@ -786,6 +787,83 @@ class TestNPUPlatform(TestBase):
+         self.assertIsNone(vllm_config.compilation_config.max_cudagraph_capture_size)
+         self.assertEqual(vllm_config.compilation_config.cudagraph_capture_sizes, [1, 2, 4])
+ 
++    def test_custom_op_defaults_preserve_user_settings(self):
++        cases = [
++            ([], ["all"]),
++            (["all"], ["all"]),
++            (["none"], ["none"]),
++            (["-SiluAndMul"], ["-SiluAndMul", "all"]),
++            (["all", "-SiluAndMul"], ["all", "-SiluAndMul"]),
++            (["none", "+SiluAndMul"], ["none", "+SiluAndMul"]),
++            (["+SiluAndMul", "-RotaryEmbedding"], ["+SiluAndMul", "-RotaryEmbedding", "all"]),
++        ]
++
++        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
++            for custom_ops, expected in cases:
++                with self.subTest(device_type=device_type, custom_ops=custom_ops):
++                    vllm_config = TestNPUPlatform.mock_vllm_config()
++                    vllm_config.compilation_config.custom_ops = list(custom_ops)
++
++                    with patch(
++                        "vllm_ascend.platform.get_current_hardware_profile",
++                        return_value=get_hardware_profile(device_type),
++                    ):
++                        self.platform.apply_config_platform_defaults(vllm_config)
++
++                    self.assertEqual(vllm_config.compilation_config.custom_ops, expected)
++
++    def test_custom_op_defaults_idempotent(self):
++        for device_type in (AscendDeviceType.A2, AscendDeviceType.A3, AscendDeviceType.A5):
++            with self.subTest(device_type=device_type):
++                vllm_config = TestNPUPlatform.mock_vllm_config()
++                vllm_config.compilation_config.custom_ops = []
++
++                with patch(
++                    "vllm_ascend.platform.get_current_hardware_profile",
++                    return_value=get_hardware_profile(device_type),
++                ):
++                    self.platform.apply_config_platform_defaults(vllm_config)
++                    self.platform.apply_config_platform_defaults(vllm_config)
++
++                self.assertEqual(vllm_config.compilation_config.custom_ops, ["all"])
++
++    def test_custom_op_defaults_skip_310p(self):
++        cases = [
++            ([], []),
++            (["all"], ["all"]),
++            (["-SiluAndMul"], ["-SiluAndMul"]),
++            (["all", "-SiluAndMul"], ["all", "-SiluAndMul"]),
++            (["none", "+SiluAndMul"], ["none", "+SiluAndMul"]),
++        ]
++
++        for custom_ops, expected in cases:
++            with self.subTest(custom_ops=custom_ops):
++                vllm_config = TestNPUPlatform.mock_vllm_config()
++                vllm_config.compilation_config.custom_ops = list(custom_ops)
++
++                with patch(
++                    "vllm_ascend.platform.get_current_hardware_profile",
++                    return_value=get_hardware_profile(AscendDeviceType._310P),
++                ):
++                    self.platform.apply_config_platform_defaults(vllm_config)
++
++                self.assertEqual(vllm_config.compilation_config.custom_ops, expected)
++
++    @patch("vllm_ascend.platform.refresh_block_size")
++    def test_setup_worker_and_scheduler_preserves_custom_ops(self, _mock_refresh_block_size):
++        cases = ([], ["all"], ["all", "-SiluAndMul"], ["none", "+SiluAndMul"])
++
++        for custom_ops in cases:
++            with self.subTest(custom_ops=custom_ops):
++                vllm_config = TestNPUPlatform.mock_vllm_config()
++                vllm_config.compilation_config.custom_ops = list(custom_ops)
++                vllm_config.parallel_config.worker_cls = "manual"
++                ascend_config = TestNPUPlatform.mock_vllm_ascend_config()
++
++                _setup_worker_and_scheduler(vllm_config, ascend_config)
++
++                self.assertEqual(vllm_config.compilation_config.custom_ops, custom_ops)
++
+     def test_check_ascend_config_oproj_tp_requires_offload_connector(self):
+         from vllm_ascend.platform import _check_ascend_config
+ 
+diff --git a/vllm_ascend/platform.py b/vllm_ascend/platform.py
+index e0051324e..2276c1c17 100644
+--- a/vllm_ascend/platform.py
++++ b/vllm_ascend/platform.py
+@@ -354,6 +354,15 @@ class NPUPlatform(Platform):
+     def apply_config_platform_defaults(cls, vllm_config: VllmConfig) -> None:
+         """Apply Ascend-specific defaults."""
+ 
++        # Ascend default: enable all custom ops unless the user chose a base mode.
++        compilation_config = vllm_config.compilation_config
++        if (
++            get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS)
++            and "all" not in compilation_config.custom_ops
++            and "none" not in compilation_config.custom_ops
++        ):
++            compilation_config.custom_ops.append("all")
++
+         # TODO: Remove this memory-saving capture-size override and its ceiling
+         # restoration once MC2 is no longer used.
+         reduced_cg_cap = _get_reduced_cg_cap(vllm_config)
+@@ -1363,10 +1372,6 @@ def _setup_worker_and_scheduler(
+ 
+     refresh_block_size(vllm_config)
+ 
+-    # Automatically activate all custom ops on profiles using the standard path.
+-    if get_current_hardware_profile().supports(HardwareCapability.AUTO_ENABLE_CUSTOM_OPS):
+-        vllm_config.compilation_config.custom_ops = ["all"]
+-
+     # Select specialized scheduler class
+     scheduler_config = ascend_config.scheduler_config
+     if scheduler_config.dyntra_lb_config.enabled and not scheduler_config.recompute_scheduler_enable:
