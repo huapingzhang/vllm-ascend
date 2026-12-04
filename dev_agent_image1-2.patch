@@ -1,0 +1,2183 @@
++            "trajectory_level": "pending",
++        }
++    return _SESSIONS[session_id]
++
++
++def _atomic_write(path: Path, data: str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(path.suffix + ".tmp")
++    tmp.write_text(data, encoding="utf-8")
++    tmp.replace(path)
++
++
++def _write_status(session: Dict[str, Any]) -> None:
++    path = session_dir(session["session_id"]) / "status.json"
++    _atomic_write(
++        path,
++        json.dumps(
++            {
++                "status": session.get("status", "running"),
++                "step_end_tool": session.get("step_end_tool"),
++                "turn": session.get("turn", 0),
++                "protocol": session.get("protocol", "pending"),
++                "trajectory_level": session.get("trajectory_level", "pending"),
++                "updated_at": time.time(),
++            },
++            ensure_ascii=False,
++            indent=2,
++        )
++        + "\n",
++    )
++
++
++def _write_state(session: Dict[str, Any]) -> None:
++    path = session_dir(session["session_id"]) / "state.json"
++    _atomic_write(
++        path,
++        json.dumps(
++            {
++                "session_id": session["session_id"],
++                "canonical_messages": session.get("canonical_messages", []),
++                "turn": session.get("turn", 0),
++                "protocol": session.get("protocol", "pending"),
++                "trajectory_level": session.get("trajectory_level", "pending"),
++            },
++            ensure_ascii=False,
++        )
++        + "\n",
++    )
++
++
++def set_protocol(session: Dict[str, Any], protocol: str, trajectory_level: str) -> None:
++    session["protocol"] = protocol
++    session["trajectory_level"] = trajectory_level
++    _write_status(session)
++
++
++def mark_running(session: Dict[str, Any]) -> None:
++    session["status"] = "running"
++    session["step_end_tool"] = None
++    _write_status(session)
++
++
++def append_turn(
++    session: Dict[str, Any],
++    prompt_token_ids: List[int],
++    response_token_ids: List[int],
++    response_logprobs: List[float],
++    content: str,
++    protocol: str,
++    trajectory_level: str,
++    keep_assistant: bool = True,
++) -> None:
++    session["turn"] = int(session.get("turn", 0)) + 1
++    record = {
++        "turn": session["turn"],
++        "protocol": protocol,
++        "trajectory_level": trajectory_level,
++        "prompt_token_ids": list(prompt_token_ids),
++        "response_token_ids": list(response_token_ids),
++        "response_logprobs": list(response_logprobs),
++        "content": content,
++        "created_at": time.time(),
++    }
++    path = session_dir(session["session_id"]) / "turns.jsonl"
++    path.parent.mkdir(parents=True, exist_ok=True)
++    with path.open("a", encoding="utf-8") as handle:
++        handle.write(json.dumps(record, ensure_ascii=False) + "\n")
++    if content and keep_assistant:
++        session.setdefault("canonical_messages", []).append(
++            {"role": "assistant", "content": content}
++        )
++    _write_state(session)
++    _write_status(session)
++
++
++def finish(session: Dict[str, Any], status: str, step_end_tool: str | None = None) -> None:
++    session["status"] = status
++    session["step_end_tool"] = step_end_tool
++    _write_status(session)
++
++
++def read_turns(session_id: str) -> List[Dict[str, Any]]:
++    path = session_dir(session_id) / "turns.jsonl"
++    if not path.exists():
++        return []
++    turns: List[Dict[str, Any]] = []
++    for line in path.read_text(encoding="utf-8").splitlines():
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            turns.append(json.loads(line))
++        except json.JSONDecodeError:
++            continue
++    return turns
++
++
++def read_status(session_id: str) -> Dict[str, Any]:
++    path = session_dir(session_id) / "status.json"
++    if not path.exists():
++        return {}
++    try:
++        return json.loads(path.read_text(encoding="utf-8"))
++    except json.JSONDecodeError:
++        return {}
+diff --git a/dev_agent/image/devagent_mock_proxy/__init__.py b/dev_agent/image/devagent_mock_proxy/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/dev_agent/image/devagent_mock_proxy/mock_proxy.py b/dev_agent/image/devagent_mock_proxy/mock_proxy.py
+new file mode 100644
+index 0000000..d81f4e8
+--- /dev/null
++++ b/dev_agent/image/devagent_mock_proxy/mock_proxy.py
+@@ -0,0 +1,151 @@
++from __future__ import annotations
++
++import argparse
++import json
++import os
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from urllib.parse import parse_qs, urlsplit
++
++
++_SESSIONS: dict[str, dict] = {}
++_LOCK = threading.Lock()
++
++
++def _session(session_id: str) -> dict:
++    if session_id not in _SESSIONS:
++        _SESSIONS[session_id] = {"segments": [], "generated": False}
++    return _SESSIONS[session_id]
++
++
++class Handler(BaseHTTPRequestHandler):
++    def log_message(self, fmt: str, *args) -> None:
++        return
++
++    def _read_json(self) -> dict:
++        length = int(self.headers.get("Content-Length") or "0")
++        if not length:
++            return {}
++        raw = self.rfile.read(length).decode("utf-8", "replace")
++        try:
++            return json.loads(raw)
++        except json.JSONDecodeError:
++            return {}
++
++    def _send_json(self, data: dict, status: int = 200) -> None:
++        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
++        self.send_response(status)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(body)))
++        self.end_headers()
++        self.wfile.write(body)
++
++    def _send_sse(self, text: str) -> None:
++        self.send_response(200)
++        self.send_header("Content-Type", "text/event-stream")
++        self.send_header("Cache-Control", "no-cache")
++        self.end_headers()
++        message_id = f"mock-{int(time.time() * 1000)}"
++        for start in range(0, len(text), 256):
++            chunk = text[start:start + 256]
++            payload = {
++                "id": message_id,
++                "object": "chat.completion.chunk",
++                "created": int(time.time()),
++                "model": "mock",
++                "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}],
++            }
++            self.wfile.write(f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
++            self.wfile.flush()
++        final = {
++            "id": message_id,
++            "object": "chat.completion.chunk",
++            "created": int(time.time()),
++            "model": "mock",
++            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
++        }
++        self.wfile.write(f"data: {json.dumps(final, ensure_ascii=False)}\n\n".encode("utf-8"))
++        self.wfile.write(b"data: [DONE]\n\n")
++        self.wfile.flush()
++
++    def do_GET(self) -> None:
++        parsed = urlsplit(self.path)
++        path = parsed.path.rstrip("/")
++        print(f"[mock-proxy] GET {path}", flush=True)
++        if path.endswith("/user/models") or path.endswith("/models"):
++            self._send_json({"data": [{"id": "mock-model", "object": "model"}]})
++            return
++        self._send_json({})
++
++    def do_POST(self) -> None:
++        parsed = urlsplit(self.path)
++        path = parsed.path.rstrip("/")
++        print(f"[mock-proxy] POST {path} session={self.headers.get('session-id', '')}", flush=True)
++        if path.endswith("/ai-code/code/generate/v3"):
++            session_id = self.headers.get("session-id", "") or "mock"
++            self._read_json()
++            reply = os.environ.get(
++                "DEVAGENT_MOCK_REPLY",
++                "<attempt_completion><result>mock completion</result></attempt_completion>",
++            )
++            with _LOCK:
++                state = _session(session_id)
++                state["segments"].append(
++                    {
++                        "role": "assistant",
++                        "vllm_token_ids": [],
++                        "vllm_logprobs": [],
++                        "prompt_token_ids": [],
++                        "content": reply,
++                    }
++                )
++                state["generated"] = True
++            self._send_sse(reply)
++            return
++        if path.endswith("/sessions/metadata"):
++            self._read_json()
++            self._send_json({"ok": True})
++            return
++        if path.endswith("/data/reset"):
++            query = parse_qs(parsed.query)
++            session_id = (query.get("session_id") or [""])[0]
++            with _LOCK:
++                state = _session(session_id)
++                state["segments"] = []
++                state["generated"] = False
++            self._send_json({"status": "ok"})
++            return
++        if path.endswith("/data"):
++            body = self._read_json()
++            session_id = str(body.get("session_id") or "")
++            with _LOCK:
++                state = _session(session_id)
++                segments = list(state["segments"])
++                data_ready = bool(segments)
++                state["segments"] = []
++            self._send_json(
++                {
++                    "segments": segments,
++                    "trajectories": [],
++                    "data_ready": data_ready,
++                    "step_end_tool": "finish" if data_ready else None,
++                }
++            )
++            return
++        self._send_json({"error": "not_found", "path": path}, status=404)
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(prog="devagent-mock-proxy")
++    parser.add_argument("--host", default=os.environ.get("DEVAGENT_PROXY_HOST", "127.0.0.1"))
++    parser.add_argument("--port", type=int, default=int(os.environ.get("DEVAGENT_PROXY_PORT", "18765")))
++    args = parser.parse_args()
++    server = ThreadingHTTPServer((args.host, args.port), Handler)
++    print(f"[mock-proxy] listening on http://{args.host}:{args.port}", flush=True)
++    server.serve_forever()
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/dev_agent/image/devagent_runtime/__init__.py b/dev_agent/image/devagent_runtime/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/dev_agent/image/devagent_runtime/__main__.py b/dev_agent/image/devagent_runtime/__main__.py
+new file mode 100644
+index 0000000..274143a
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/__main__.py
+@@ -0,0 +1,36 @@
++from __future__ import annotations
++
++import argparse
++from pathlib import Path
++
++from . import ci, gui, paths, prepare
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(prog="devagent")
++    sub = parser.add_subparsers(dest="command", required=True)
++
++    prepare_parser = sub.add_parser("prepare")
++    prepare_parser.add_argument("--input", default=str(paths.PREPARE_INPUT))
++    prepare_parser.add_argument("--out", default=str(paths.PREPARE_OUTPUT))
++
++    gui_parser = sub.add_parser("gui")
++    gui_parser.add_argument("--input", default=str(paths.GUI_INPUT))
++    gui_parser.add_argument("--out", default=str(paths.GUI_OUTPUT))
++
++    ci_parser = sub.add_parser("ci")
++    ci_parser.add_argument("--input", default=str(paths.CI_INPUT))
++    ci_parser.add_argument("--out", default=str(paths.CI_OUTPUT))
++
++    args = parser.parse_args()
++    if args.command == "prepare":
++        return prepare.run(Path(args.input), Path(args.out))
++    if args.command == "gui":
++        return gui.run(Path(args.input), Path(args.out))
++    if args.command == "ci":
++        return ci.run(Path(args.input), Path(args.out))
++    return 2
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/dev_agent/image/devagent_runtime/ci.py b/dev_agent/image/devagent_runtime/ci.py
+new file mode 100644
+index 0000000..641a349
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/ci.py
+@@ -0,0 +1,213 @@
++from __future__ import annotations
++
++import shlex
++import subprocess
++import time
++from pathlib import Path
++from typing import Any
++
++from . import contracts, image_env, paths
++
++
++def _log(log_path: Path, message: str) -> None:
++    log_path.parent.mkdir(parents=True, exist_ok=True)
++    with log_path.open("a", encoding="utf-8") as f:
++        f.write(message + "\n")
++    print(message, flush=True)
++
++
++def _quote(value: str) -> str:
++    return shlex.quote(str(value))
++
++
++def _unique(items: list[str]) -> list[str]:
++    seen: set[str] = set()
++    result: list[str] = []
++    for item in items:
++        if item and item not in seen:
++            seen.add(item)
++            result.append(item)
++    return result
++
++
++def _group_selectors(w: dict[str, Any], selectors: list[str]) -> str:
++    rc = image_env.run_case_module()
++    base, _, _ = image_env.build_env(w)
++    base = str(base or "")
++    language = str(w.get("language") or "")
++    framework = str(w.get("test_framework") or "")
++    if language in ("python", "py") or framework == "pytest":
++        files = _unique([str(item).split("::", 1)[0] for item in selectors])
++        return (
++            f"{base} " + " ".join(_quote(item) for item in files)
++            + ' -rA --tb=line --color=no -p no:cacheprovider -o addopts=""'
++        )
++    if framework == "maven":
++        classes = _unique([str(item).split("#", 1)[0] for item in selectors])
++        return f"{base} test -Dtest={','.join(classes)}"
++    if framework == "gradle":
++        tests = _unique([str(item).split("#", 1)[0] for item in selectors])
++        args = " ".join(f"--tests {_quote(item)}" for item in tests)
++        return f"{base} test {args}"
++    if framework in ("vitest", "jest", "mocha"):
++        files = _unique([str(item).split("::", 1)[0] for item in selectors])
++        return f"{base} " + " ".join(_quote(item) for item in files)
++    fallback: list[str] = []
++    for selector in selectors:
++        fallback.extend(image_env.translate(w, [selector]))
++    return " && ".join(fallback)
++
++
++def _build_commands(w: dict[str, Any], selectors: list[str]) -> list[str]:
++    if not selectors:
++        return []
++    rc = image_env.run_case_module()
++    commands: list[str] = []
++    grouped: list[str] = []
++    for selector in selectors:
++        text = str(selector)
++        if rc.is_command(text):
++            commands.append(str(rc.sanitize_cmd(w, text)))
++        else:
++            grouped.append(text)
++    commands = _unique(commands)
++    if grouped:
++        commands.append(_group_selectors(w, grouped))
++    return [item for item in commands if item]
++
++
++def _map_label(label: str) -> str:
++    if label == "ALL_PASSED":
++        return "pass"
++    if label in ("ALL_FAILED", "MIXED"):
++        return "fail"
++    if label == "TIMEOUT":
++        return "timeout"
++    if label in ("NO_TESTS", "UNKNOWN") or label.startswith("ENV_ERROR"):
++        return "error"
++    return "error"
++
++
++def _run_group(w: dict[str, Any], selectors: list[str], timeout: float, log_path: Path) -> dict[str, Any]:
++    commands = _build_commands(w, selectors)
++    if not commands:
++        return {
++            "status": "skipped",
++            "cmd": "",
++            "exit_code": None,
++            "duration_sec": 0.0,
++            "stdout_tail": "",
++            "stderr_tail": "",
++            "details": [],
++        }
++    _, env, _ = image_env.build_env(w)
++    started = time.time()
++    details: list[dict[str, Any]] = []
++    labels: list[str] = []
++    last_code: int | None = None
++    stdout_tail = ""
++    stderr_tail = ""
++    for command in commands:
++        _log(log_path, f"run: {command}")
++        run_started = time.time()
++        timed_out = False
++        try:
++            process = subprocess.run(
++                command,
++                cwd=str(paths.TESTBED),
++                env=env,
++                shell=True,
++                text=True,
++                capture_output=True,
++                timeout=timeout,
++            )
++            code = process.returncode
++            output = (process.stdout or "") + (process.stderr or "")
++            stdout = process.stdout or ""
++            stderr = process.stderr or ""
++        except subprocess.TimeoutExpired as exc:
++            timed_out = True
++            code = 124
++            stdout = exc.stdout if isinstance(exc.stdout, str) else ""
++            stderr = exc.stderr if isinstance(exc.stderr, str) else ""
++            output = "TIMEOUT"
++        label = "TIMEOUT" if timed_out else image_env.classify_return_code(code, output, True)
++        labels.append(label)
++        last_code = code
++        stdout_tail = stdout[-4000:]
++        stderr_tail = stderr[-4000:]
++        details.append(
++            {
++                "cmd": command,
++                "exit_code": code,
++                "duration_sec": round(time.time() - run_started, 3),
++                "label": label,
++                "stdout_tail": stdout_tail,
++                "stderr_tail": stderr_tail,
++            }
++        )
++    if "TIMEOUT" in labels:
++        status = "timeout"
++    elif any(_map_label(label) == "fail" for label in labels):
++        status = "fail"
++    elif all(_map_label(label) == "pass" for label in labels):
++        status = "pass"
++    else:
++        status = "error"
++    return {
++        "status": status,
++        "cmd": " && ".join(commands),
++        "exit_code": last_code,
++        "duration_sec": round(time.time() - started, 3),
++        "stdout_tail": stdout_tail,
++        "stderr_tail": stderr_tail,
++        "details": details,
++    }
++
++
++def run(input_path: Path | None = None, output_path: Path | None = None) -> int:
++    input_path = Path(input_path or paths.CI_INPUT)
++    output_path = Path(output_path or paths.CI_OUTPUT)
++    log_path = paths.LOG_DIR / "ci.log"
++    payload = contracts.read_json(input_path, {}) or {}
++    result = {
++        "ok": False,
++        "partial": {},
++        "full": {},
++        "env_id": "",
++        "venv_path": "",
++        "errors": [],
++    }
++    _log(log_path, f"ci input={input_path}")
++    missing = contracts.require_fields(payload, ["workspace", "FAIL_TO_PASS"])
++    if missing:
++        result["errors"].append("missing_fields: " + ",".join(missing))
++        contracts.write_json(output_path, result)
++        return 2
++    prepare = contracts.read_json(paths.PREPARE_OUTPUT, {}) or {}
++    gui = contracts.read_json(paths.GUI_OUTPUT, {}) or {}
++    env_id = str(prepare.get("env_id") or "")
++    if not env_id:
++        result["errors"].append("prepare_result_missing_env")
++        contracts.write_json(output_path, result)
++        return 3
++    result["env_id"] = env_id
++    end_reason = str(gui.get("end_reason") or "")
++    try:
++        w = image_env.resolve_env(env_id)
++        timeout = float(payload.get("timeout") or paths.CI_TIMEOUT)
++        result["venv_path"] = str((paths.ENVS_ROOT / env_id / "venv"))
++        result["partial"] = _run_group(
++            w, [str(item) for item in payload.get("FAIL_TO_PASS") or []], timeout, log_path
++        )
++        result["full"] = _run_group(
++            w, [str(item) for item in payload.get("PASS_TO_PASS") or []], timeout, log_path
++        )
++        result["ok"] = True
++        contracts.write_json(output_path, result)
++        return 0
++    except Exception as exc:
++        result["errors"].append(str(exc))
++        contracts.write_json(output_path, result)
++        _log(log_path, f"ci failed: {exc}")
++        return 5
+diff --git a/dev_agent/image/devagent_runtime/config.py b/dev_agent/image/devagent_runtime/config.py
+new file mode 100644
+index 0000000..1bd9c5b
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/config.py
+@@ -0,0 +1,125 @@
++from __future__ import annotations
++
++import copy
++import os
++from pathlib import Path
++from typing import Any
++
++try:
++    import yaml
++except Exception:  # pragma: no cover - image is expected to ship PyYAML
++    yaml = None
++
++
++DEFAULT_CONFIG: dict[str, Any] = {
++    "paths": {
++        "work_dir": "/var/lib/devagent",
++        "testbed": "/testbed",
++        "repos_root": "/repos",
++        "envs_root": "/opt/envs",
++        "worklist": "/home/ai-user/solidify-worklist.json",
++        "run_case": "/home/ai-user/run_case.py",
++    },
++    "code_server": {
++        "bin": "/usr/lib/code-server/bin/code-server",
++        "port": 9000,
++        "home": "/home/ai-user",
++        "extensions_dir": "/home/ai-user/.local/share/code-server/extensions",
++        "user_data_dir": "/var/lib/devagent/code-server",
++    },
++    "gateway": {
++        "host": "127.0.0.1",
++        "port": 18765,
++        "tokenizer_path": "/opt/qwen-tokenizer",
++        "system_prompt_file": "/opt/devagent/config/system_prompt.txt",
++        "max_tokens": 4096,
++        "max_model_len": 16384,
++        "backend_timeout": 300,
++        "trace_dir": "/var/lib/devagent/gateway-trace",
++        "reuse_if_same": True,
++    },
++    "browser": {
++        "profile_dir": "/usr/chrome-persistent-data",
++        "profile_mode": "copy",
++        "profile_copy_dir": "/var/lib/devagent/chrome-profile",
++        "headless": True,
++        "viewport": [1920, 1080],
++        "args": [
++            "--no-sandbox",
++            "--disable-blink-features=AutomationControlled",
++            "--disable-gpu",
++            "--disable-dev-shm-usage",
++        ],
++    },
++    "plugin": {
++        "extension_id": "CMB.claude-dev-cmb",
++        "local_host_config": {
++            "portalBackendHost": "auto",
++            "apiMcpmarketEndpoint": "",
++        },
++        "global_state": {
++            "yoloModeToggled": True,
++            "vscodeTerminalExecutionMode": "backgroundExec",
++            "maxConsecutiveMistakes": 100,
++            "autoApprovalSettings": {
++                "version": 1,
++                "enableNotifications": False,
++                "actions": {
++                    "readFiles": True,
++                    "editFiles": True,
++                    "executeSafeCommands": True,
++                    "executeAllCommands": True,
++                    "useBrowser": False,
++                    "useMcp": False,
++                },
++            },
++        },
++        "settings_json": {"security.workspace.trust.enabled": False},
++    },
++    "runtime": {
++        "poll_timeout": 3600,
++        "poll_interval": 2,
++        "max_decisions": 5,
++        "ci_timeout": 600,
++    },
++}
++
++
++def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
++    result = copy.deepcopy(base)
++    for key, value in (override or {}).items():
++        if isinstance(value, dict) and isinstance(result.get(key), dict):
++            result[key] = _deep_merge(result[key], value)
++        else:
++            result[key] = copy.deepcopy(value)
++    return result
++
++
++def config_path() -> Path:
++    return Path(os.environ.get("DEVAGENT_IMAGE_CONFIG", "/opt/devagent/config/image.yaml"))
++
++
++def load_config() -> dict[str, Any]:
++    path = config_path()
++    data: dict[str, Any] = {}
++    if path.exists() and yaml is not None:
++        loaded = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
++        if isinstance(loaded, dict):
++            data = loaded
++    return _deep_merge(DEFAULT_CONFIG, data)
++
++
++_CONFIG = load_config()
++
++
++def get_config() -> dict[str, Any]:
++    return _CONFIG
++
++
++def get_value(path: str, default: Any = None) -> Any:
++    current: Any = _CONFIG
++    for part in path.split("."):
++        if not isinstance(current, dict) or part not in current:
++            return default
++        current = current[part]
++    return current
+diff --git a/dev_agent/image/devagent_runtime/contracts.py b/dev_agent/image/devagent_runtime/contracts.py
+new file mode 100644
+index 0000000..32ec9de
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/contracts.py
+@@ -0,0 +1,48 @@
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++from typing import Any
++
++
++def read_json(path: str | Path, default: Any = None) -> Any:
++    p = Path(path)
++    if not p.exists():
++        return default
++    with p.open("r", encoding="utf-8") as f:
++        return json.load(f)
++
++
++def write_json(path: str | Path, data: Any) -> Path:
++    p = Path(path)
++    p.parent.mkdir(parents=True, exist_ok=True)
++    tmp = p.with_suffix(p.suffix + ".tmp")
++    with tmp.open("w", encoding="utf-8") as f:
++        json.dump(data, f, ensure_ascii=False, indent=2)
++        f.write("\n")
++    tmp.replace(p)
++    return p
++
++
++def chmod_readable(path: str | Path) -> None:
++    p = Path(path)
++    try:
++        os.chmod(p, 0o644)
++    except OSError:
++        pass
++
++
++def require_fields(data: dict[str, Any], fields: list[str]) -> list[str]:
++    missing = []
++    for name in fields:
++        cur: Any = data
++        ok = True
++        for part in name.split("."):
++            if not isinstance(cur, dict) or part not in cur or cur[part] in (None, ""):
++                ok = False
++                break
++            cur = cur[part]
++        if not ok:
++            missing.append(name)
++    return missing
+diff --git a/dev_agent/image/devagent_runtime/gateway_manager.py b/dev_agent/image/devagent_runtime/gateway_manager.py
+new file mode 100644
+index 0000000..7582aa9
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/gateway_manager.py
+@@ -0,0 +1,194 @@
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import signal
++import subprocess
++import sys
++import time
++import urllib.request
++from pathlib import Path
++from typing import Any, Dict
++
++from . import paths
++from .config import get_value
++
++
++def _hash_config(config: Dict[str, Any]) -> str:
++    payload = {key: value for key, value in config.items() if key != "config_hash"}
++    return hashlib.sha256(
++        json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
++    ).hexdigest()
++
++
++def _prompt_hash(path: str) -> str:
++    p = Path(path)
++    if not p.exists():
++        return ""
++    return hashlib.sha256(p.read_bytes()).hexdigest()
++
++
++def build_runtime_config(payload: Dict[str, Any]) -> Dict[str, Any]:
++    endpoint = str(payload.get("model_endpoint_url") or "").strip()
++    if not endpoint:
++        raise RuntimeError("missing_model_endpoint_url")
++    config: Dict[str, Any] = {
++        "model_endpoint_url": endpoint,
++        "host": str(get_value("gateway.host", "127.0.0.1")),
++        "port": int(get_value("gateway.port", 18765)),
++        "tokenizer_path": os.environ.get(
++            "DEVAGENT_GATEWAY_TOKENIZER_PATH",
++            str(get_value("gateway.tokenizer_path", "/opt/qwen-tokenizer")),
++        ),
++        "system_prompt_file": os.environ.get(
++            "DEVAGENT_GATEWAY_SYSTEM_PROMPT_FILE",
++            str(get_value("gateway.system_prompt_file", "/opt/devagent/config/system_prompt.txt")),
++        ),
++        "max_tokens": int(get_value("gateway.max_tokens", 4096)),
++        "max_model_len": int(get_value("gateway.max_model_len", 16384)),
++        "backend_timeout": float(get_value("gateway.backend_timeout", 300)),
++        "trace_dir": str(get_value("gateway.trace_dir", "/var/lib/devagent/gateway-trace")),
++        "reuse_if_same": bool(get_value("gateway.reuse_if_same", True)),
++    }
++    config["system_prompt_sha256"] = _prompt_hash(config["system_prompt_file"])
++    config["config_hash"] = _hash_config(config)
++    return config
++
++
++def _read_json(path: Path) -> Dict[str, Any]:
++    if not path.exists():
++        return {}
++    try:
++        return json.loads(path.read_text(encoding="utf-8"))
++    except Exception:
++        return {}
++
++
++def _write_json(path: Path, data: Dict[str, Any]) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    tmp = path.with_suffix(path.suffix + ".tmp")
++    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
++    tmp.replace(path)
++
++
++def _health(port: int) -> Dict[str, Any]:
++    try:
++        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=3) as response:
++            if response.status != 200:
++                return {}
++            return json.loads(response.read().decode("utf-8"))
++    except Exception:
++        return {}
++
++
++def _alive(pid: int) -> bool:
++    if pid <= 0:
++        return False
++    try:
++        os.kill(pid, 0)
++        return True
++    except OSError:
++        return False
++
++
++def _stop(pid: int) -> None:
++    if not _alive(pid):
++        return
++    try:
++        os.kill(pid, signal.SIGTERM)
++    except OSError:
++        return
++    deadline = time.time() + 15
++    while time.time() < deadline:
++        if not _alive(pid):
++            return
++        time.sleep(0.5)
++    try:
++        os.kill(pid, signal.SIGKILL)
++    except OSError:
++        pass
++
++
++def start_or_reuse(payload: Dict[str, Any], log_path: Path) -> Dict[str, Any]:
++    config = build_runtime_config(payload)
++    config_path = paths.GATEWAY_CONFIG
++    pid_path = paths.WORK_DIR / "gateway.pid"
++    old_config = _read_json(config_path)
++    old_pid = 0
++    if pid_path.exists():
++        try:
++            old_pid = int(pid_path.read_text(encoding="utf-8").strip() or "0")
++        except Exception:
++            old_pid = 0
++    old_health = _health(config["port"]) if old_pid else {}
++    if (
++        config.get("reuse_if_same", True)
++        and old_pid
++        and _alive(old_pid)
++        and old_health.get("status") == "ok"
++        and old_health.get("pid") == old_pid
++        and old_config.get("config_hash") == config["config_hash"]
++        and old_health.get("config_hash") == config["config_hash"]
++    ):
++        return {
++            "gateway_url": f"http://127.0.0.1:{config['port']}",
++            "gateway_pid": old_pid,
++            "gateway_config_hash": config["config_hash"],
++            "reused": True,
++        }
++
++    _stop(old_pid)
++    if _health(config["port"]):
++        raise RuntimeError(f"gateway_port_in_use: {config['port']}")
++
++    config_path.parent.mkdir(parents=True, exist_ok=True)
++    _write_json(config_path, config)
++    trace_dir = Path(config["trace_dir"])
++    trace_dir.mkdir(parents=True, exist_ok=True)
++    log_path.parent.mkdir(parents=True, exist_ok=True)
++    log = log_path.open("a", encoding="utf-8")
++    env = dict(os.environ)
++    env["PYTHONPATH"] = "/opt/devagent" + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
++    env["DEVAGENT_GATEWAY_CONFIG"] = str(config_path)
++    command = [
++        sys.executable,
++        "-m",
++        "uvicorn",
++        "devagent_gateway.app:app",
++        "--host",
++        str(config["host"]),
++        "--port",
++        str(config["port"]),
++    ]
++    if os.geteuid() == 0:
++        command = ["runuser", "-u", paths.RUN_USER, "--", *command]
++    process = subprocess.Popen(
++        command,
++        env=env,
++        stdout=log,
++        stderr=subprocess.STDOUT,
++        start_new_session=True,
++    )
++    pid_path.write_text(str(process.pid), encoding="utf-8")
++    deadline = time.time() + 60
++    while time.time() < deadline:
++        health = _health(config["port"])
++        if health.get("status") == "ok":
++            actual_pid = int(health.get("pid") or process.pid)
++            pid_path.write_text(str(actual_pid), encoding="utf-8")
++            subprocess.run(
++                ["chown", "-R", f"{paths.RUN_USER}:{paths.RUN_GROUP}", str(trace_dir)],
++                check=False,
++                capture_output=True,
++            )
++            return {
++                "gateway_url": f"http://127.0.0.1:{config['port']}",
++                "gateway_pid": actual_pid,
++                "gateway_config_hash": config["config_hash"],
++                "reused": False,
++            }
++        if process.poll() is not None:
++            break
++        time.sleep(0.5)
++    raise RuntimeError("gateway_start_timeout")
+diff --git a/dev_agent/image/devagent_runtime/gui.py b/dev_agent/image/devagent_runtime/gui.py
+new file mode 100644
+index 0000000..a270cec
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/gui.py
+@@ -0,0 +1,482 @@
++from __future__ import annotations
++
++import asyncio
++import json
++import os
++import shutil
++import shlex
++import socket
++import sqlite3
++import subprocess
++import time
++import urllib.error
++import urllib.request
++from pathlib import Path
++from typing import Any
++
++from . import contracts, image_env, paths
++from .config import get_value
++
++
++def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
++    result = dict(base)
++    for key, value in (override or {}).items():
++        if isinstance(value, dict) and isinstance(result.get(key), dict):
++            result[key] = _deep_merge(result[key], value)
++        else:
++            result[key] = value
++    return result
++
++
++def _log(log_path: Path, message: str) -> None:
++    log_path.parent.mkdir(parents=True, exist_ok=True)
++    with log_path.open("a", encoding="utf-8") as f:
++        f.write(message + "\n")
++    print(message, flush=True)
++
++
++def _post_json(url: str, payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
++    request = urllib.request.Request(
++        url,
++        data=json.dumps(payload).encode("utf-8"),
++        headers={"Content-Type": "application/json"},
++        method="POST",
++    )
++    with urllib.request.urlopen(request, timeout=timeout) as response:
++        raw = response.read().decode("utf-8")
++    return json.loads(raw) if raw.strip() else {}
++
++
++_AUTO_APPROVAL_DEFAULTS: dict[str, Any] = {
++    "version": 1,
++    "enabled": True,
++    "favorites": [],
++    "maxRequests": 20,
++    "enableNotifications": False,
++    "actions": {
++        "readFiles": True,
++        "readFilesExternally": True,
++        "editFiles": True,
++        "editFilesExternally": True,
++        "executeSafeCommands": True,
++        "executeAllCommands": True,
++        "useBrowser": False,
++        "useMcp": False,
++    },
++}
++
++
++def _read_extension_state(connection: sqlite3.Connection, extension_id: str) -> dict[str, Any]:
++    row = connection.execute(
++        "SELECT value FROM ItemTable WHERE key = ?", (extension_id,)
++    ).fetchone()
++    if not row or not row[0]:
++        return {}
++    raw = row[0]
++    if isinstance(raw, (bytes, bytearray)):
++        raw = raw.decode("utf-8", "replace")
++    try:
++        parsed = json.loads(raw)
++    except (TypeError, json.JSONDecodeError):
++        return {}
++    return parsed if isinstance(parsed, dict) else {}
++
++
++def _write_local_host_config(proxy_url: str, user_data_dir: Path | None = None) -> None:
++    base = Path(user_data_dir) if user_data_dir else paths.CODE_SERVER_USER_DATA
++    db = base / "User" / "globalStorage" / "state.vscdb"
++    db.parent.mkdir(parents=True, exist_ok=True)
++    connection = sqlite3.connect(str(db))
++    connection.execute(
++        "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)"
++    )
++    # VS Code stores an extension's globalState as one JSON blob keyed by the
++    # extension id (the Memento), not as top-level ItemTable keys.
++    extension_id = str(get_value("plugin.extension_id", "CMB.claude-dev-cmb"))
++    global_state = _read_extension_state(connection, extension_id)
++    local_config = _deep_merge(
++        dict(global_state.get("localHostConfig") or {}),
++        dict(get_value("plugin.local_host_config", {}) or {}),
++    )
++    local_config["backendHost"] = proxy_url
++    portal = str(local_config.get("portalBackendHost") or "")
++    if not portal or portal == "auto":
++        local_config["portalBackendHost"] = proxy_url
++    global_state["localHostConfig"] = local_config
++    for key, raw_value in dict(get_value("plugin.global_state", {}) or {}).items():
++        if key == "autoApprovalSettings":
++            merged = _deep_merge(
++                _AUTO_APPROVAL_DEFAULTS,
++                dict(global_state.get(key) or {}),
++            )
++            raw_value = _deep_merge(merged, dict(raw_value or {}))
++        global_state[key] = raw_value
++    value = json.dumps(global_state, ensure_ascii=False)
++    connection.execute(
++        "INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?)",
++        (extension_id, value),
++    )
++    for legacy_key in (
++        "localHostConfig",
++        "yoloModeToggled",
++        "vscodeTerminalExecutionMode",
++        "maxConsecutiveMistakes",
++        "autoApprovalSettings",
++    ):
++        connection.execute("DELETE FROM ItemTable WHERE key = ?", (legacy_key,))
++    connection.commit()
++    connection.close()
++    if os.geteuid() == 0:
++        subprocess.run(
++            ["chown", "-R", f"{paths.RUN_USER}:{paths.RUN_GROUP}", str(db.parent)],
++            check=False,
++            capture_output=True,
++        )
++
++
++def _port_open(port: int, host: str = "127.0.0.1") -> bool:
++    try:
++        with socket.create_connection((host, port), timeout=1):
++            return True
++    except OSError:
++        return False
++
++
++def _pick_port(start: int) -> int:
++    port = start
++    for _ in range(20):
++        if not _port_open(port):
++            return port
++        port += 1
++    return start
++
++
++def _prepare_browser_profile(log_path: Path) -> Path:
++    source = paths.BROWSER_PROFILE_DIR
++    mode = paths.BROWSER_PROFILE_MODE.lower()
++    if mode != "copy":
++        return source
++    destination = paths.BROWSER_PROFILE_COPY_DIR
++    if destination.exists():
++        shutil.rmtree(destination, ignore_errors=True)
++    destination.parent.mkdir(parents=True, exist_ok=True)
++    shutil.copytree(source, destination, dirs_exist_ok=True)
++    for name in ("SingletonLock", "SingletonCookie", "SingletonSocket", "LOCK", "LOG"):
++        target = destination / name
++        if target.is_symlink() or target.is_file():
++            target.unlink(missing_ok=True)
++        elif target.is_dir():
++            shutil.rmtree(target, ignore_errors=True)
++    _log(log_path, f"browser profile copied: {source} -> {destination}")
++    return destination
++
++
++def _spawn_code_server(
++    env: dict[str, str],
++    log_path: Path,
++    user_data_dir: Path,
++    port: int,
++) -> tuple[subprocess.Popen | None, int]:
++    chosen = _pick_port(port)
++    if chosen != port:
++        _log(log_path, f"port {port} busy, using {chosen}")
++    command = [
++        paths.CODE_SERVER_BIN,
++        "--disable-workspace-trust",
++        "--auth",
++        "none",
++        "--bind-addr",
++        f"127.0.0.1:{chosen}",
++        "--extensions-dir",
++        str(paths.EXTENSIONS_DIR),
++        "--user-data-dir",
++        str(user_data_dir),
++        str(paths.TESTBED),
++    ]
++    if os.geteuid() == 0:
++        command = ["runuser", "-u", paths.RUN_USER, "--"] + command
++    output = (log_path.parent / "code-server.log").open("a", encoding="utf-8")
++    process = subprocess.Popen(
++        command,
++        env=env,
++        stdout=output,
++        stderr=subprocess.STDOUT,
++        start_new_session=True,
++    )
++    started = time.time()
++    while time.time() - started < 60:
++        if _port_open(chosen):
++            _log(log_path, f"code-server started on {chosen}")
++            return process, chosen
++        time.sleep(0.5)
++    process.terminate()
++    raise RuntimeError("code_server_start_timeout")
++
++
++async def _get_session_id(frame) -> str:
++    try:
++        element = frame.locator('div[style="pointer-events: none;"]')
++        text = (await element.text_content()) or ""
++        return text.strip()
++    except Exception:
++        return ""
++
++
++async def _find_chat_frame(page):
++    for _ in range(30):
++        for frame in page.frames:
++            try:
++                if await frame.locator('textarea[data-testid="chat-input"]').count() > 0:
++                    return frame
++            except Exception:
++                continue
++        await asyncio.sleep(1)
++    return None
++
++
++def _load_trace(session_id: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
++    trace_dir = paths.GATEWAY_TRACE_DIR / session_id
++    turns_path = trace_dir / "turns.jsonl"
++    segments: list[dict[str, Any]] = []
++    trajectories: list[dict[str, Any]] = []
++    if not turns_path.exists():
++        return segments, trajectories
++    for line in turns_path.read_text(encoding="utf-8").splitlines():
++        line = line.strip()
++        if not line:
++            continue
++        try:
++            turn = json.loads(line)
++        except json.JSONDecodeError:
++            continue
++        segments.append(
++            {
++                "role": "assistant",
++                "token_ids": list(turn.get("response_token_ids") or []),
++                "logprobs": list(turn.get("response_logprobs") or []),
++                "prompt_token_ids": list(turn.get("prompt_token_ids") or []),
++                "content": str(turn.get("content") or ""),
++            }
++        )
++        response_ids = list(turn.get("response_token_ids") or [])
++        trajectories.append(
++            {
++                "prompt_token_ids": list(turn.get("prompt_token_ids") or []),
++                "response_token_ids": response_ids,
++                "response_mask": [1] * len(response_ids),
++                "response_logprobs": list(turn.get("response_logprobs") or []),
++                "trajectory_level": turn.get("trajectory_level", "text"),
++            }
++        )
++    return segments, trajectories
++
++
++def _latest_task_messages(started_at: float) -> Path | None:
++    root = (
++        paths.CODE_SERVER_USER_DATA
++        / "User"
++        / "globalStorage"
++        / "cmb.claude-dev-cmb"
++        / "tasks"
++    )
++    candidates = list(root.glob("*/ui_messages.json"))
++    if not candidates:
++        return None
++    candidates.sort(key=lambda item: item.stat().st_mtime, reverse=True)
++    for candidate in candidates:
++        if candidate.stat().st_mtime >= started_at - 5:
++            return candidate
++    return None
++
++
++def _completion_state(messages_path: Path | None) -> str | None:
++    if messages_path is None or not messages_path.exists():
++        return None
++    messages = contracts.read_json(messages_path, []) or []
++    for message in messages:
++        if message.get("ask") == "completion_result":
++            return "ask"
++    for message in messages:
++        if message.get("say") == "completion_result":
++            return "say"
++    return None
++
++
++def _write_final_status(session_id: str) -> None:
++    status_path = paths.GATEWAY_TRACE_DIR / session_id / "status.json"
++    contracts.write_json(
++        status_path,
++        {
++            "status": "finish",
++            "step_end_tool": "attempt_completion",
++            "finished_by": "gui",
++            "updated_at": time.time(),
++        },
++    )
++
++
++async def _run_browser(
++    initial_message: str,
++    log_path: Path,
++    port: int,
++) -> tuple[str, str, list[dict[str, Any]], list[dict[str, Any]]]:
++    from playwright.async_api import async_playwright
++
++    profile_dir = _prepare_browser_profile(log_path)
++    url = f"http://127.0.0.1:{port}/?folder={paths.TESTBED}"
++    viewport = paths.BROWSER_VIEWPORT if len(paths.BROWSER_VIEWPORT) == 2 else [1920, 1080]
++    async with async_playwright() as playwright:
++        context = await playwright.chromium.launch_persistent_context(
++            user_data_dir=str(profile_dir),
++            headless=paths.BROWSER_HEADLESS,
++            args=paths.BROWSER_ARGS,
++            viewport={"width": int(viewport[0]), "height": int(viewport[1])},
++        )
++        try:
++            page = context.pages[0] if context.pages else await context.new_page()
++            await page.goto(url, timeout=30000, wait_until="domcontentloaded")
++            button = page.locator('a[aria-label="DevAgent (Alt+J)"]')
++            await button.wait_for(state="visible", timeout=30000)
++            await button.click(force=True)
++            chat_frame = await _find_chat_frame(page)
++            if chat_frame is None:
++                raise RuntimeError("chat_input_not_found")
++            input_box = chat_frame.locator('textarea[data-testid="chat-input"]')
++            await input_box.wait_for(state="visible", timeout=30000)
++            task_started = time.time()
++            await input_box.fill(initial_message)
++            await input_box.press("Enter")
++            await asyncio.sleep(3)
++            session_id = await _get_session_id(chat_frame)
++            if not session_id:
++                raise RuntimeError("plugin_session_id_not_found")
++            _log(log_path, f"plugin session_id={session_id}")
++            status_path = paths.GATEWAY_TRACE_DIR / session_id / "status.json"
++            end_reason = "timeout"
++            decisions = 0
++            started = time.time()
++            timeout = paths.POLL_TIMEOUT
++            deadline = started + timeout if timeout > 0 else None
++            while deadline is None or time.time() < deadline:
++                status = contracts.read_json(status_path, {}) or {}
++                state = str(status.get("status") or "running")
++                if state == "error":
++                    end_reason = "error"
++                    break
++                if status.get("step_end_tool") == "decision":
++                    await input_box.fill(
++                        "Continue without asking questions. Make a reasonable assumption and complete the task."
++                    )
++                    await input_box.press("Enter")
++                    decisions += 1
++                    if decisions >= paths.MAX_DECISIONS:
++                        end_reason = "max_decisions"
++                        break
++                    await asyncio.sleep(1)
++                    continue
++
++                messages_path = _latest_task_messages(task_started)
++                completion = _completion_state(messages_path)
++                if completion == "ask":
++                    # At this point the plugin has already displayed completion_result,
++                    # saved the completion checkpoint, and is only waiting for optional
++                    # user feedback. There is no separate "confirm completion" button.
++                    await asyncio.sleep(2)
++                    end_reason = "finish"
++                    _write_final_status(session_id)
++                    _log(log_path, "plugin completion_result observed")
++                    break
++                await asyncio.sleep(paths.POLL_INTERVAL)
++            segments, trajectories = _load_trace(session_id)
++            return session_id, end_reason, segments, trajectories
++        finally:
++            await context.close()
++
++
++def run(input_path: Path | None = None, output_path: Path | None = None) -> int:
++    input_path = Path(input_path or paths.GUI_INPUT)
++    output_path = Path(output_path or paths.GUI_OUTPUT)
++    log_path = paths.LOG_DIR / "gui.log"
++    payload = contracts.read_json(input_path, {}) or {}
++    result = {
++        "ok": False,
++        "plugin_session_id": "",
++        "end_reason": "",
++        "segments": [],
++        "trajectories": [],
++        "diagnostics": {"code_server_port": paths.CODE_SERVER_PORT, "log_dir": str(paths.LOG_DIR)},
++        "errors": [],
++    }
++    _log(log_path, f"gui input={input_path}")
++    prepare = contracts.read_json(paths.PREPARE_OUTPUT, {}) or {}
++    missing = contracts.require_fields(payload, ["messages", "workspace"])
++    if missing:
++        result["errors"].append("missing_fields: " + ",".join(missing))
++        contracts.write_json(output_path, result)
++        return 2
++    messages = payload.get("messages") or []
++    initial = next(
++        (str(item.get("content") or "") for item in messages if item.get("role") == "user"),
++        "",
++    )
++    if not initial:
++        result["errors"].append("empty_user_message")
++        contracts.write_json(output_path, result)
++        return 2
++    proxy_url = str(
++        prepare.get("gateway_url") or payload.get("proxy_url") or paths.PROXY_URL
++    ).rstrip("/")
++    workspace = Path(str(payload["workspace"]))
++    env_id = str(prepare.get("env_id") or "")
++    if not env_id:
++        result["errors"].append("prepare_result_missing_env")
++        contracts.write_json(output_path, result)
++        return 3
++    process = None
++    try:
++        w = image_env.resolve_env(env_id)
++        _, env, _ = image_env.build_env(w)
++        env.setdefault("HOME", str(paths.CODE_SERVER_HOME))
++        env["DEVAGENT_PROXY_URL"] = proxy_url
++        user_data = paths.CODE_SERVER_USER_DATA
++        user_data.mkdir(parents=True, exist_ok=True)
++        (user_data / "User").mkdir(parents=True, exist_ok=True)
++        (user_data / "User" / "settings.json").write_text(
++            json.dumps(dict(get_value("plugin.settings_json", {}) or {}), ensure_ascii=False),
++            encoding="utf-8",
++        )
++        _write_local_host_config(proxy_url, user_data)
++        if os.geteuid() == 0:
++            subprocess.run(
++                ["chown", "-R", f"{paths.RUN_USER}:{paths.RUN_GROUP}", str(user_data)],
++                check=False,
++                capture_output=True,
++            )
++        process, port = _spawn_code_server(env, log_path, user_data, paths.CODE_SERVER_PORT)
++        result["diagnostics"]["code_server_port"] = port
++        session_id, end_reason, segments, trajectories = asyncio.run(
++            _run_browser(initial, log_path, port)
++        )
++        result.update(
++            {
++                "ok": end_reason in ("finish", "error", "timeout", "max_decisions"),
++                "plugin_session_id": session_id,
++                "end_reason": end_reason,
++                "segments": segments,
++                "trajectories": trajectories,
++            }
++        )
++        contracts.write_json(output_path, result)
++        return 0 if result["ok"] else 4
++    except Exception as exc:
++        result["errors"].append(str(exc))
++        contracts.write_json(output_path, result)
++        _log(log_path, f"gui failed: {exc}")
++        return 4
++    finally:
++        if process is not None:
++            process.terminate()
++            try:
++                process.wait(timeout=10)
++            except subprocess.TimeoutExpired:
++                process.kill()
+diff --git a/dev_agent/image/devagent_runtime/image_env.py b/dev_agent/image/devagent_runtime/image_env.py
+new file mode 100644
+index 0000000..0a0f219
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/image_env.py
+@@ -0,0 +1,224 @@
++from __future__ import annotations
++
++import importlib.util
++import os
++import shlex
++from pathlib import Path
++from typing import Any
++
++from . import paths
++
++
++_RUN_CASE: Any = None
++
++
++def run_case_module() -> Any:
++    global _RUN_CASE
++    if _RUN_CASE is None:
++        spec = importlib.util.spec_from_file_location("devagent_run_case", paths.RUN_CASE)
++        if spec is None or spec.loader is None:
++            raise RuntimeError(f"run_case_not_found: {paths.RUN_CASE}")
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        _RUN_CASE = module
++    return _RUN_CASE
++
++
++def load_worklist() -> list[dict[str, Any]]:
++    return list(run_case_module().load_worklist())
++
++
++def resolve_env(env_id: str) -> dict[str, Any]:
++    for item in load_worklist():
++        if item.get("env_id") == env_id:
++            return item
++    raise RuntimeError(f"env_not_found: {env_id}")
++
++
++def env_path(env_id: str) -> Path:
++    return paths.ENVS_ROOT / env_id
++
++
++def require_env_done(env_id: str) -> Path:
++    path = env_path(env_id)
++    if not (path / ".done").exists():
++        raise RuntimeError(f"env_not_ready: {path}")
++    return path
++
++
++def setup_testbed(repo: str, base_commit: str) -> None:
++    rc = run_case_module()
++    repo_name = repo.split("/")[-1]
++    ok, reason = rc.setup_testbed(repo_name, base_commit)
++    if not ok:
++        raise RuntimeError(f"setup_testbed_failed: {reason}")
++
++
++def build_env(w: dict[str, Any]) -> tuple[str | None, dict[str, str], str]:
++    rc = run_case_module()
++    return rc.build_env(w)
++
++
++def translate(w: dict[str, Any], selectors: list[str]) -> list[str]:
++    rc = run_case_module()
++    return list(rc.translate(w, selectors))
++
++
++def classify_return_code(return_code: int, output: str, expect_fail: bool) -> str:
++    rc = run_case_module()
++    return str(rc.classify(return_code, output, expect_fail))
++
++
++def is_command(entry: str) -> bool:
++    rc = run_case_module()
++    return bool(rc.is_command(entry))
++
++
++def sanitize_command(w: dict[str, Any], entry: str) -> str:
++    rc = run_case_module()
++    return str(rc.sanitize_cmd(w, entry))
++
++
++def materialize_env(w: dict[str, Any], workspace: Path, log) -> None:
++    env_dir = require_env_done(str(w["env_id"]))
++    language = str(w.get("language") or "")
++    if language in ("typescript", "javascript"):
++        _materialize_node(w, env_dir, workspace, log)
++    elif language == "python":
++        _materialize_python(w, env_dir, workspace, log)
++    else:
++        log(f"env {w['env_id']} language={language}; no extra materialize")
++
++
++def _materialize_node(w: dict[str, Any], env_dir: Path, workspace: Path, log) -> None:
++    rc = run_case_module()
++    source = env_dir / "node_modules"
++    target = workspace / "node_modules"
++    if not source.is_dir():
++        log(f"node_modules missing in {env_dir}")
++        return
++    _, env, _ = build_env(w)
++    if target.exists():
++        rc.sh(f"rm -rf {shlex.quote(str(target))}", timeout=600)
++    same_device = os.stat(env_dir).st_dev == os.stat(workspace).st_dev
++    copied = False
++    if same_device:
++        code, _ = rc.sh(
++            f"cp -al {shlex.quote(str(source))} {shlex.quote(str(target))}",
++            timeout=1800,
++        )
++        copied = code == 0
++    if not copied:
++        code, _ = rc.sh(
++            f"cp -a {shlex.quote(str(source))} {shlex.quote(str(target))}",
++            timeout=3600,
++        )
++        copied = code == 0
++    if not copied:
++        raise RuntimeError("node_modules_materialize_failed")
++    npm_cache = Path("/opt/cache/npm")
++    if npm_cache.is_dir():
++        npm_env = dict(env)
++        npm_env.update(
++            {
++                "npm_config_cache": str(npm_cache),
++                "npm_config_registry": "https://registry.npmmirror.com",
++                "HUSKY": "0",
++            }
++        )
++        rc.sh(
++            "npm install --offline --no-audit --no-fund --legacy-peer-deps "
++            "--ignore-scripts --no-save",
++            cwd=workspace,
++            env=npm_env,
++            timeout=1800,
++        )
++        if not (target / ".bin").is_dir():
++            rc.sh(f"rm -rf {shlex.quote(str(target))}", timeout=600)
++            if same_device:
++                rc.sh(
++                    f"cp -al {shlex.quote(str(source))} {shlex.quote(str(target))}",
++                    timeout=1800,
++                )
++            if not target.exists():
++                rc.sh(
++                    f"cp -a {shlex.quote(str(source))} {shlex.quote(str(target))}",
++                    timeout=3600,
++                )
++    log("node_modules materialized")
++
++
++def _python_top_level(w: dict[str, Any]) -> str | None:
++    if w.get("language") != "python":
++        return None
++    name = str(w.get("repo", "")).split("/")[-1]
++    special = {"create-typescript-app": None, "hypothesis": "hypothesis"}
++    if name in special:
++        return special[name]
++    return name.replace("-", "_")
++
++
++def _materialize_python(w: dict[str, Any], env_dir: Path, workspace: Path, log) -> None:
++    rc = run_case_module()
++    venv = env_dir / "venv"
++    python = venv / "bin" / "python"
++    if not python.exists():
++        raise RuntimeError(f"venv_missing: {venv}")
++    _, env, _ = build_env(w)
++    reconcile = getattr(rc, "reconcile_pinned", None)
++    if callable(reconcile):
++        reconcile(w, str(env_dir))
++    baked_build = env_dir / "build"
++    if baked_build.is_dir() and not (workspace / "build").exists():
++        rc.sh(
++            f"cp -a {shlex.quote(str(baked_build))} {shlex.quote(str(workspace / 'build'))}",
++            timeout=1800,
++        )
++    no_deps = str(w.get("no_deps") or "").strip()
++    if no_deps:
++        command = no_deps.replace("python -m pip", f"{python} -m pip")
++        code, _ = rc.sh(
++            f"{command} --no-index --force-reinstall",
++            cwd=workspace,
++            env=env,
++            timeout=1800,
++        )
++        if code != 0:
++            log("editable relink failed; keep baked .pth")
++    top = _python_top_level(w)
++    if top:
++        code, _ = rc.sh(
++            f'{python} -c "import {top}"',
++            cwd=workspace,
++            env=env,
++            timeout=900,
++        )
++        if code != 0:
++            package_cache = Path("/opt/meson-packagecache")
++            if package_cache.is_dir():
++                rc.sh(
++                    f"mkdir -p {shlex.quote(str(workspace / 'subprojects' / 'packagecache'))} && "
++                    f"cp -n {shlex.quote(str(package_cache))}/*.tar.gz "
++                    f"{shlex.quote(str(workspace / 'subprojects' / 'packagecache'))}/ "
++                    "2>/dev/null || true",
++                    timeout=300,
++                )
++            rc.sh(f"rm -rf {shlex.quote(str(workspace / 'build'))}", timeout=600)
++            install = str(w.get("install") or "").strip()
++            if install:
++                install_env = dict(env)
++                install_env.update(
++                    {
++                        "PIP_NO_INDEX": "1",
++                        "PIP_FIND_LINKS": "/opt/wheelhouse/testdeps",
++                    }
++                )
++                code, _ = rc.sh(install, cwd=workspace, env=install_env, timeout=3600)
++                if code == 0 and (workspace / "build").is_dir():
++                    rc.sh(
++                        f"rm -rf {shlex.quote(str(env_dir / 'build'))} && "
++                        f"cp -a {shlex.quote(str(workspace / 'build'))} "
++                        f"{shlex.quote(str(env_dir / 'build'))}",
++                        timeout=1800,
++                    )
++    log("python env materialized")
+diff --git a/dev_agent/image/devagent_runtime/paths.py b/dev_agent/image/devagent_runtime/paths.py
+new file mode 100644
+index 0000000..837f2f3
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/paths.py
+@@ -0,0 +1,87 @@
++from __future__ import annotations
++
++import os
++from pathlib import Path
++
++from .config import get_value
++
++
++def _env_path(name: str, config_name: str, default: str) -> Path:
++    return Path(os.environ.get(name, str(get_value(config_name, default))))
++
++
++def _env_float(name: str, config_name: str, default: float) -> float:
++    return float(os.environ.get(name, str(get_value(config_name, default))))
++
++
++def _env_int(name: str, config_name: str, default: int) -> int:
++    return int(os.environ.get(name, str(get_value(config_name, default))))
++
++
++WORK_DIR = _env_path("DEVAGENT_WORK_DIR", "paths.work_dir", "/var/lib/devagent")
++PREPARE_INPUT = WORK_DIR / "prepare_input.json"
++PREPARE_OUTPUT = WORK_DIR / "prepare.json"
++GUI_INPUT = WORK_DIR / "gui_input.json"
++GUI_OUTPUT = WORK_DIR / "gui.json"
++CI_INPUT = WORK_DIR / "ci_input.json"
++CI_OUTPUT = WORK_DIR / "ci.json"
++LOG_DIR = WORK_DIR / "logs"
++
++TESTBED = _env_path("DEVAGENT_TESTBED", "paths.testbed", "/testbed")
++REPOS_ROOT = _env_path("DEVAGENT_REPOS_ROOT", "paths.repos_root", "/repos")
++ENVS_ROOT = _env_path("DEVAGENT_ENVS_ROOT", "paths.envs_root", "/opt/envs")
++WORKLIST = _env_path("DEVAGENT_WORKLIST", "paths.worklist", "/home/ai-user/solidify-worklist.json")
++RUN_CASE = _env_path("DEVAGENT_RUN_CASE", "paths.run_case", "/home/ai-user/run_case.py")
++
++CODE_SERVER_BIN = str(
++    os.environ.get("DEVAGENT_CODE_SERVER_BIN", str(get_value("code_server.bin", "/usr/lib/code-server/bin/code-server")))
++)
++CODE_SERVER_PORT = int(
++    os.environ.get("DEVAGENT_CODE_SERVER_PORT", str(get_value("code_server.port", 9000)))
++)
++CODE_SERVER_HOME = _env_path(
++    "DEVAGENT_CODE_SERVER_HOME", "code_server.home", "/home/ai-user"
++)
++CODE_SERVER_USER_DATA = _env_path(
++    "DEVAGENT_CODE_SERVER_USER_DATA",
++    "code_server.user_data_dir",
++    "/var/lib/devagent/code-server",
++)
++EXTENSIONS_DIR = _env_path(
++    "DEVAGENT_EXTENSIONS_DIR",
++    "code_server.extensions_dir",
++    "/home/ai-user/.local/share/code-server/extensions",
++)
++GATEWAY_CONFIG = _env_path(
++    "DEVAGENT_GATEWAY_CONFIG", "gateway.runtime_config", "/var/lib/devagent/gateway.runtime.json"
++)
++GATEWAY_TRACE_DIR = _env_path(
++    "DEVAGENT_GATEWAY_TRACE_DIR", "gateway.trace_dir", "/var/lib/devagent/gateway-trace"
++)
++
++BROWSER_PROFILE_DIR = _env_path(
++    "DEVAGENT_BROWSER_PROFILE_DIR",
++    "browser.profile_dir",
++    "/usr/chrome-persistent-data",
++)
++BROWSER_PROFILE_MODE = str(
++    os.environ.get("DEVAGENT_BROWSER_PROFILE_MODE", str(get_value("browser.profile_mode", "copy")))
++)
++BROWSER_PROFILE_COPY_DIR = _env_path(
++    "DEVAGENT_BROWSER_PROFILE_COPY_DIR",
++    "browser.profile_copy_dir",
++    "/var/lib/devagent/chrome-profile",
++)
++BROWSER_HEADLESS = str(
++    os.environ.get("DEVAGENT_BROWSER_HEADLESS", str(get_value("browser.headless", True)))
++).lower() not in ("0", "false", "no")
++BROWSER_VIEWPORT = list(get_value("browser.viewport", [1920, 1080]))
++BROWSER_ARGS = list(get_value("browser.args", []))
++
++RUN_USER = os.environ.get("DEVAGENT_RUN_USER", "ai-user")
++RUN_GROUP = os.environ.get("DEVAGENT_RUN_GROUP", "ai-group")
++PROXY_URL = os.environ.get("DEVAGENT_PROXY_URL", "http://127.0.0.1:18765")
++POLL_TIMEOUT = _env_float("DEVAGENT_POLL_TIMEOUT", "runtime.poll_timeout", 1800)
++POLL_INTERVAL = _env_float("DEVAGENT_POLL_INTERVAL", "runtime.poll_interval", 2)
++MAX_DECISIONS = _env_int("DEVAGENT_MAX_DECISIONS", "runtime.max_decisions", 5)
++CI_TIMEOUT = _env_float("DEVAGENT_CI_TIMEOUT", "runtime.ci_timeout", 600)
+diff --git a/dev_agent/image/devagent_runtime/prepare.py b/dev_agent/image/devagent_runtime/prepare.py
+new file mode 100644
+index 0000000..66923bb
+--- /dev/null
++++ b/dev_agent/image/devagent_runtime/prepare.py
+@@ -0,0 +1,126 @@
++from __future__ import annotations
++
++import subprocess
++from pathlib import Path
++
++from . import contracts, gateway_manager, image_env, paths
++
++
++def _log(log_path: Path, message: str) -> None:
++    log_path.parent.mkdir(parents=True, exist_ok=True)
++    with log_path.open("a", encoding="utf-8") as f:
++        f.write(message + "\n")
++    print(message, flush=True)
++
++
++def _apply_patch(patch_text: str, workspace: Path, patch_path: Path) -> None:
++    patch_path.write_text(patch_text, encoding="utf-8")
++    check = subprocess.run(
++        ["git", "-C", str(workspace), "apply", "--check", str(patch_path)],
++        text=True,
++        capture_output=True,
++    )
++    if check.returncode != 0:
++        detail = (check.stderr or check.stdout or "").strip()
++        raise RuntimeError(f"test_patch_apply_failed: {detail}")
++    apply = subprocess.run(
++        ["git", "-C", str(workspace), "apply", str(patch_path)],
++        text=True,
++        capture_output=True,
++    )
++    if apply.returncode != 0:
++        detail = (apply.stderr or apply.stdout or "").strip()
++        raise RuntimeError(f"test_patch_apply_failed: {detail}")
++
++
++def _chown(workspace: Path) -> None:
++    subprocess.run(
++        ["chown", "-R", f"{paths.RUN_USER}:{paths.RUN_GROUP}", str(workspace)],
++        check=False,
++        capture_output=True,
++    )
++
++
++def run(input_path: Path | None = None, output_path: Path | None = None) -> int:
++    input_path = Path(input_path or paths.PREPARE_INPUT)
++    output_path = Path(output_path or paths.PREPARE_OUTPUT)
++    log_path = paths.LOG_DIR / "prepare.log"
++    payload = contracts.read_json(input_path, {}) or {}
++    errors: list[str] = []
++    warnings: list[str] = []
++    result = {
++        "ok": False,
++        "workspace": str(paths.TESTBED),
++        "actual_commit": "",
++        "env_id": "",
++        "env_path": "",
++        "language": "",
++        "test_framework": "",
++        "gateway_url": "",
++        "gateway_pid": 0,
++        "gateway_config_hash": "",
++        "model_endpoint_url": "",
++        "warnings": warnings,
++        "errors": errors,
++        "log": str(log_path),
++    }
++    _log(log_path, f"prepare input={input_path}")
++    missing = contracts.require_fields(
++        payload, ["repo", "base_commit", "extra_info.env", "model_endpoint_url"]
++    )
++    if missing:
++        errors.append("missing_fields: " + ",".join(missing))
++        contracts.write_json(output_path, result)
++        return 2
++    repo = str(payload["repo"])
++    base_commit = str(payload["base_commit"])
++    env_id = str((payload.get("extra_info") or {}).get("env") or "")
++    test_patch = str((payload.get("extra_info") or {}).get("test_patch") or "")
++    result["env_id"] = env_id
++    try:
++        image_env.setup_testbed(repo, base_commit)
++        subprocess.run(
++            ["git", "-C", str(paths.TESTBED), "reset", "--hard", base_commit],
++            check=False,
++            capture_output=True,
++        )
++        subprocess.run(
++            ["git", "-C", str(paths.TESTBED), "clean", "-fd"],
++            check=False,
++            capture_output=True,
++        )
++        _log(log_path, f"checkout {repo}@{base_commit}")
++        if test_patch:
++            _apply_patch(test_patch, paths.TESTBED, paths.WORK_DIR / "test.patch")
++            _log(log_path, "test_patch applied")
++        w = image_env.resolve_env(env_id)
++        result["language"] = str(w.get("language") or "")
++        result["test_framework"] = str(w.get("test_framework") or "")
++        env_dir = image_env.require_env_done(env_id)
++        result["env_path"] = str(env_dir)
++        image_env.materialize_env(w, paths.TESTBED, lambda msg: _log(log_path, msg))
++        _chown(paths.TESTBED)
++        gateway = gateway_manager.start_or_reuse(payload, paths.LOG_DIR / "gateway.log")
++        result.update(gateway)
++        result["model_endpoint_url"] = str(payload.get("model_endpoint_url") or "")
++        _log(
++            log_path,
++            "gateway "
++            f"url={gateway['gateway_url']} pid={gateway['gateway_pid']} "
++            f"reused={gateway.get('reused')}",
++        )
++        head = subprocess.run(
++            ["git", "-C", str(paths.TESTBED), "rev-parse", "HEAD"],
++            text=True,
++            capture_output=True,
++        )
++        if head.returncode == 0:
++            result["actual_commit"] = head.stdout.strip()
++        result["ok"] = True
++        contracts.write_json(output_path, result)
++        return 0
++    except Exception as exc:
++        errors.append(str(exc))
++        contracts.write_json(output_path, result)
++        _log(log_path, f"prepare failed: {exc}")
++        return 3
+diff --git a/dev_agent/image/patch_plugin.py b/dev_agent/image/patch_plugin.py
+new file mode 100644
+index 0000000..7ff5a9c
+--- /dev/null
++++ b/dev_agent/image/patch_plugin.py
+@@ -0,0 +1,65 @@
++from pathlib import Path
++
++EXT = Path("/home/ai-user/.local/share/code-server/extensions/cmb.claude-dev-cmb-2.20.0/public")
++HARDCODED = '"http://lt5404-aicode-gateway.paas.cmbchina.cn"'
++ENV_EXPR = '(process.env.DEVAGENT_PROXY_URL||"http://127.0.0.1:18765")'
++
++
++def patch_constants() -> None:
++    path = EXT / "shared" / "constants" / "index.js"
++    if not path.exists():
++        return
++    text = path.read_text(encoding="utf-8")
++    text = text.replace(HARDCODED, ENV_EXPR)
++    path.write_text(text, encoding="utf-8")
++
++
++def patch_extension() -> None:
++    path = EXT / "extension.js"
++    if not path.exists():
++        return
++    text = path.read_text(encoding="utf-8")
++    text = text.replace(HARDCODED, ENV_EXPR)
++    old = 'null===(o=t.globalState.get("localHostConfig"))||void 0===o?void 0:o.backendHost'
++    new = (
++        '(t.globalState.get("localHostConfig")&&'
++        't.globalState.get("localHostConfig").backendHost)||'
++        f'(process.env.DEVAGENT_PROXY_URL||"http://127.0.0.1:18765")'
++    )
++    text = text.replace(old, new)
++    path.write_text(text, encoding="utf-8")
++
++
++def patch_defaults() -> None:
++    """code-server 的扩展 globalState 存在浏览器 IndexedDB，写 state.vscdb 无效。
++
++    直接把镜像需要的默认值打进插件 bundle：YOLO、全量自动审批、后台终端。
++    """
++    path = EXT / "extension.js"
++    if not path.exists():
++        return
++    text = path.read_text(encoding="utf-8")
++    replacements = {
++        'vscodeTerminalExecutionMode:{default:"vscodeTerminal"}': (
++            'vscodeTerminalExecutionMode:{default:"backgroundExec"}'
++        ),
++        "maxConsecutiveMistakes:{default:3}": "maxConsecutiveMistakes:{default:100}",
++        "yoloModeToggled:{default:!1}": "yoloModeToggled:{default:!0}",
++        (
++            "editFiles:!1,editFilesExternally:!1,"
++            "executeSafeCommands:!1,executeAllCommands:!1"
++        ): (
++            "editFiles:!0,editFilesExternally:!0,"
++            "executeSafeCommands:!0,executeAllCommands:!0"
++        ),
++    }
++    for old, new in replacements.items():
++        if old in text:
++            text = text.replace(old, new)
++    path.write_text(text, encoding="utf-8")
++
++
++if __name__ == "__main__":
++    patch_constants()
++    patch_extension()
++    patch_defaults()
+diff --git a/dev_agent/image/smoke/coverage.py b/dev_agent/image/smoke/coverage.py
+new file mode 100644
+index 0000000..8057670
+--- /dev/null
++++ b/dev_agent/image/smoke/coverage.py
+@@ -0,0 +1,62 @@
++from __future__ import annotations
++
++import argparse
++import json
++import subprocess
++from pathlib import Path
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--data", required=True)
++    parser.add_argument("--repos", default="/repos")
++    parser.add_argument("--envs", default="/opt/envs")
++    parser.add_argument("--check-commit", action="store_true")
++    parser.add_argument("--out", default="/var/lib/devagent/coverage.json")
++    args = parser.parse_args()
++
++    repos = Path(args.repos)
++    envs = Path(args.envs)
++    total = 0
++    bad: list[dict[str, str]] = []
++    with Path(args.data).open("r", encoding="utf-8") as f:
++        for line in f:
++            line = line.strip()
++            if not line:
++                continue
++            total += 1
++            row = json.loads(line)
++            repo = str(row.get("repo") or "")
++            base_commit = str(row.get("base_commit") or "")
++            env_id = str((row.get("extra_info") or {}).get("env") or "")
++            repo_dir = repos / repo.split("/")[-1]
++            reason = ""
++            if not (repo_dir / ".git").exists():
++                reason = f"repo_missing:{repo_dir}"
++            elif not (envs / env_id / ".done").exists():
++                reason = f"env_missing:{env_id}"
++            elif args.check_commit:
++                check = subprocess.run(
++                    ["git", "-C", str(repo_dir), "cat-file", "-e", f"{base_commit}^{{commit}}"],
++                    capture_output=True,
++                )
++                if check.returncode != 0:
++                    reason = f"commit_missing:{base_commit}"
++            if reason:
++                bad.append({"instance_id": str(row.get("instance_id") or ""), "reason": reason})
++
++    result = {
++        "total": total,
++        "bad": bad,
++        "covered": total - len(bad),
++        "ok": not bad,
++    }
++    out = Path(args.out)
++    out.parent.mkdir(parents=True, exist_ok=True)
++    out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
++    print(json.dumps(result, ensure_ascii=False, indent=2))
++    return 0 if not bad else 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/dev_agent/image/smoke/find_index.py b/dev_agent/image/smoke/find_index.py
+new file mode 100644
+index 0000000..b641942
+--- /dev/null
++++ b/dev_agent/image/smoke/find_index.py
+@@ -0,0 +1,26 @@
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--data", required=True)
++    parser.add_argument("--repo", required=True)
++    args = parser.parse_args()
++    with Path(args.data).open("r", encoding="utf-8") as f:
++        for index, line in enumerate(f):
++            line = line.strip()
++            if not line:
++                continue
++            row = json.loads(line)
++            if row.get("repo") == args.repo:
++                print(index)
++                return 0
++    return 1
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/dev_agent/image/smoke/l1_l3.sh b/dev_agent/image/smoke/l1_l3.sh
+new file mode 100755
+index 0000000..96724a5
+--- /dev/null
++++ b/dev_agent/image/smoke/l1_l3.sh
+@@ -0,0 +1,29 @@
++#!/bin/sh
++set -eu
++
++DOCKER=${DOCKER:-docker}
++IMAGE=${IMAGE:-kylin-swe-sandbox:v10.1}
++DATA=${DATA:-/home/zhping/training_data_priority_575.jsonl}
++INDEX=${INDEX:-0}
++MODEL_ENDPOINT=${MODEL_ENDPOINT:-http://127.0.0.1:8333/v1/completions}
++WORK=${WORK:-/tmp/devagent-smoke}
++SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
++
++mkdir -p "$WORK"
++
++$DOCKER run --rm --platform linux/arm64 \
++  -v "$SCRIPT_DIR:/opt/smoke:ro" \
++  -v "$DATA:/data/train.jsonl:ro" \
++  -v "$WORK:/work" \
++  -e DEVAGENT_WORK_DIR=/work \
++  -e PYTHONPATH=/opt/devagent \
++  -e MODEL_ENDPOINT="$MODEL_ENDPOINT" \
++  "$IMAGE" bash -lc "
++set -e
++python3 /opt/smoke/coverage.py --data /data/train.jsonl --check-commit --out /work/coverage.json
++python3 /opt/smoke/make_inputs.py --data /data/train.jsonl --index $INDEX --work-dir /work --model-endpoint-url "$MODEL_ENDPOINT"
++devagent-prepare --input /work/prepare_input.json --out /work/prepare.json
++git -C /testbed apply /work/gold.patch
++devagent-ci --input /work/ci_input.json --out /work/ci.json
++python3 -c 'import json;d=json.load(open(\"/work/ci.json\"));print(\"partial\",d[\"partial\"][\"status\"]);print(\"full\",d[\"full\"][\"status\"])'
++"
+diff --git a/dev_agent/image/smoke/l4_mock.sh b/dev_agent/image/smoke/l4_mock.sh
+new file mode 100755
+index 0000000..eb7ed2d
+--- /dev/null
++++ b/dev_agent/image/smoke/l4_mock.sh
+@@ -0,0 +1,31 @@
++#!/bin/sh
++set -eu
++
++DOCKER=${DOCKER:-docker}
++IMAGE=${IMAGE:-kylin-swe-sandbox:v10.1}
++DATA=${DATA:-/home/zhping/training_data_priority_575.jsonl}
++INDEX=${INDEX:-0}
++MODEL_ENDPOINT=${MODEL_ENDPOINT:-http://127.0.0.1:8333/v1/completions}
++WORK=${WORK:-/tmp/devagent-smoke-gui}
++SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
++
++mkdir -p "$WORK"
++
++$DOCKER run --rm --platform linux/arm64 \
++  -v "$SCRIPT_DIR:/opt/smoke:ro" \
++  -v "$DATA:/data/train.jsonl:ro" \
++  -v "$WORK:/work" \
++  -e DEVAGENT_WORK_DIR=/work \
++  -e PYTHONPATH=/opt/devagent \
++  -e MODEL_ENDPOINT="$MODEL_ENDPOINT" \
++  "$IMAGE" bash -lc "
++set -e
++python3 /opt/smoke/make_inputs.py --data /data/train.jsonl --index $INDEX --work-dir /work --model-endpoint-url "$MODEL_ENDPOINT"
++devagent-prepare --input /work/prepare_input.json --out /work/prepare.json
++devagent-mock-proxy > /work/mock-proxy.log 2>&1 &
++MOCK_PID=\$!
++sleep 2
++devagent-gui --input /work/gui_input.json --out /work/gui.json
++kill \$MOCK_PID 2>/dev/null || true
++python3 -c 'import json;d=json.load(open(\"/work/gui.json\"));print(\"end_reason\",d.get(\"end_reason\"));print(\"plugin_session_id\",d.get(\"plugin_session_id\"))'
++"
+diff --git a/dev_agent/image/smoke/make_inputs.py b/dev_agent/image/smoke/make_inputs.py
+new file mode 100644
+index 0000000..147ea26
+--- /dev/null
++++ b/dev_agent/image/smoke/make_inputs.py
+@@ -0,0 +1,57 @@
++from __future__ import annotations
++
++import argparse
++import json
++from pathlib import Path
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser()
++    parser.add_argument("--data", required=True)
++    parser.add_argument("--index", type=int, default=0)
++    parser.add_argument("--work-dir", default="/var/lib/devagent")
++    parser.add_argument("--model-endpoint-url", required=True)
++    parser.add_argument("--workspace", default="/testbed")
++    args = parser.parse_args()
++
++    row = None
++    with Path(args.data).open("r", encoding="utf-8") as f:
++        for index, line in enumerate(f):
++            if index == args.index:
++                row = json.loads(line)
++                break
++    if row is None:
++        raise SystemExit(f"index_out_of_range: {args.index}")
++
++    extra = row.get("extra_info") or {}
++    prepare = {
++        "repo": row.get("repo"),
++        "base_commit": row.get("base_commit"),
++        "model_endpoint_url": args.model_endpoint_url,
++        "extra_info": {
++            "env": extra.get("env"),
++            "test_patch": extra.get("test_patch") or "",
++        },
++    }
++    gui = {
++        "messages": row.get("messages") or [],
++        "workspace": args.workspace,
++    }
++    ci = {
++        "workspace": args.workspace,
++        "FAIL_TO_PASS": extra.get("FAIL_TO_PASS") or [],
++        "PASS_TO_PASS": extra.get("PASS_TO_PASS") or [],
++    }
++
++    work = Path(args.work_dir)
++    work.mkdir(parents=True, exist_ok=True)
++    (work / "prepare_input.json").write_text(json.dumps(prepare, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
++    (work / "gui_input.json").write_text(json.dumps(gui, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
++    (work / "ci_input.json").write_text(json.dumps(ci, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
++    (work / "gold.patch").write_text(str(extra.get("patch") or ""), encoding="utf-8")
++    print(f"wrote inputs to {work}")
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
