@@ -1,0 +1,2000 @@
+diff --git a/dev_agent/image/.dockerignore b/dev_agent/image/.dockerignore
+new file mode 100644
+index 0000000..0ead8c2
+--- /dev/null
++++ b/dev_agent/image/.dockerignore
+@@ -0,0 +1,6 @@
++__pycache__/
++*.pyc
++*.pyo
++*.log
++smoke/*.json
++smoke/*.patch
+diff --git a/dev_agent/image/Dockerfile b/dev_agent/image/Dockerfile
+new file mode 100644
+index 0000000..4a2899f
+--- /dev/null
++++ b/dev_agent/image/Dockerfile
+@@ -0,0 +1,34 @@
++ARG BASE_IMAGE=kylin-swe-sandbox:v10
++FROM ${BASE_IMAGE}
++
++COPY devagent_runtime /opt/devagent/devagent_runtime
++COPY devagent_gateway /opt/devagent/devagent_gateway
++COPY devagent_mock_proxy /opt/devagent/devagent_mock_proxy
++COPY config/image.yaml /opt/devagent/config/image.yaml
++COPY config/system_prompt.txt /opt/devagent/config/system_prompt.txt
++
++USER root
++
++COPY bin/devagent-prepare /usr/local/bin/devagent-prepare
++COPY bin/devagent-gui /usr/local/bin/devagent-gui
++COPY bin/devagent-ci /usr/local/bin/devagent-ci
++COPY bin/devagent-mock-proxy /usr/local/bin/devagent-mock-proxy
++RUN chmod 755 /usr/local/bin/devagent-*
++
++COPY patch_plugin.py /tmp/patch_plugin.py
++RUN python3 /tmp/patch_plugin.py && rm -f /tmp/patch_plugin.py
++
++# DevAgent's search_files tool resolves ripgrep from vscodeAppRoot/node_modules/@vscode/ripgrep/bin/.
++# code-server ships it under @vscode/ripgrep-universal, so expose it at the expected path.
++RUN RG=/usr/lib/code-server/lib/vscode/node_modules/@vscode/ripgrep-universal/bin/linux-arm64/rg \
++    && DEST=/usr/lib/code-server/lib/vscode/node_modules/@vscode/ripgrep/bin \
++    && mkdir -p "$DEST" \
++    && chmod +x "$RG" \
++    && ln -sf "$RG" "$DEST/rg"
++
++USER ai-user
++
++# Keep the base /entrypoint.sh so fixuid and /entrypoint.d still run.
++# Passing a command prevents it from starting the unused :9000 code-server
++# and :8080 sandbox server; DevAgent GUI starts its own code-server.
++CMD ["sleep", "infinity"]
+diff --git a/dev_agent/image/README.md b/dev_agent/image/README.md
+new file mode 100644
+index 0000000..82de9c7
+--- /dev/null
++++ b/dev_agent/image/README.md
+@@ -0,0 +1,735 @@
++# DevAgent 镜像运行时说明
++
++## 1. 架构
++
++### 1.1 总体架构
++
++```mermaid
++flowchart LR
++  UA["Uni-Agent<br/>训练 / 编排"]
++  IMG["DevAgent 镜像（沙箱容器）<br/>devagent-prepare<br/>devagent-gui<br/>devagent-ci"]
++  LLM["外部大模型服务<br/>model_endpoint_url"]
++
++  UA -->|"prepare_input.json<br/>gui_input.json<br/>ci_input.json<br/>model_endpoint_url"| IMG
++  IMG -->|"prepare.json<br/>gui.json<br/>ci.json"| UA
++  IMG -->|"POST /ai-code/code/generate/v3"| LLM
++  LLM -->|"文本 / token ids / logprobs"| IMG
++```
++
++三个框的交付关系：
++
++| 框 | 职责 | 与 DevAgent 镜像的交付 |
++|---|---|---|
++| DevAgent 镜像 | 对外提供 `prepare` / `gui` / `ci` 三个接口 | 接收输入和模型 URL，返回 prepare/gui/ci 结果 |
++| Uni-Agent | 训练/编排侧 | 生成输入、传入模型 URL、调用三个接口、收集结果并计算 reward |
++| 外部大模型服务 | 实际推理 | Gateway 通过 `model_endpoint_url` 原样调用；不参与会话和工具执行 |
++
++DevAgent 镜像内部逻辑总结：
++
++- `devagent-prepare`：完成工作区、test patch 和环境准备，并启动内部 Gateway。
++- `devagent-gui`：完成 Agent 执行，启动 code-server/插件，由内部 Gateway 转发模型请求并收集 token 轨迹。
++- `devagent-ci`：完成评测，在同一工作区运行 `FAIL_TO_PASS` / `PASS_TO_PASS`。
++- 三个接口共享 `/testbed` 和 `prepare.json`；Gateway 只对插件暴露 `generate/v3` 和 `/health`。
++
++### 1.2 本项目提供的三个接口
++
++本项目主要提供三个命令，供 Uni-Agent 在沙箱内依次调用。输入字段、输出字段和内部动作统一见第 3 章。
++
++| 接口 / 命令 | 镜像内位置 | 含义 | 大致作用 | 输入 / 输出 |
++|---|---|---|---|---|
++| `devagent-prepare` | `/usr/local/bin/devagent-prepare` | 工作区与环境准备接口 | 检出代码、重置 `/testbed`、应用 test patch、物化环境、启动或复用 Gateway | 见 3.1 |
++| `devagent-gui` | `/usr/local/bin/devagent-gui` | Agent 执行接口 | 启动 code-server 和插件、提交任务、驱动 Agent 修改代码、收集 token 轨迹 | 见 3.2 |
++| `devagent-ci` | `/usr/local/bin/devagent-ci` | 测试评测接口 | 在 Agent 修改后的工作区运行 `FAIL_TO_PASS` 和 `PASS_TO_PASS`，输出 CI 结果 | 见 3.3 |
++
++调用顺序通常是：
++
++```text
++Uni-Agent -> devagent-prepare -> devagent-gui -> devagent-ci
++```
++
++### 1.3 镜像内结构
++
++```text
++/opt/devagent/
++  devagent_runtime/       # prepare / gui / ci / 配置加载
++  devagent_gateway/       # 镜像内 Gateway
++  config/image.yaml
++  config/system_prompt.txt
++```
++
++Dockerfile 设置了：
++
++```dockerfile
++CMD ["sleep", "infinity"]
++```
++
++容器启动时仍会执行基础镜像 `/entrypoint.sh` 的 `fixuid` 和 `entrypoint.d`，但不会默认启动 9000 code-server 和 8080 sandbox；GUI 自己启动 code-server。
++
++## 2. 使用方法
++
++### 2.1 构建镜像
++
++#### 方式 A：基于已有基础镜像
++
++```bash
++cd dev_agent/image
++
++BASE_IMAGE=kylin-swe-sandbox:v10 \
++OUT_IMAGE=kylin-swe-sandbox:v10.1 \
++bash build.sh
++```
++
++#### 方式 B：基于 tar 包
++
++```bash
++cd dev_agent/image
++
++BASE_IMAGE=/path/to/kylin-swe-sandbox-v10.tar \
++BASE_IMAGE_TAG=kylin-swe-sandbox:v10 \
++OUT_IMAGE=kylin-swe-sandbox:v10.1 \
++bash build.sh
++```
++
++`build.sh` 在 `BASE_IMAGE` 以 `.tar` 结尾时会自动执行 `docker load`。
++
++### 2.2 启动容器
++
++```bash
++IMAGE_NAME=kylin-swe-sandbox:v10.1
++CONTAINER=devagent-verify
++
++docker run -d --name "$CONTAINER" \
++  --shm-size 64m \
++  -v /path/to/tokenizer:/opt/qwen-tokenizer:ro \
++  "$IMAGE_NAME"
++
++docker exec -u 0 "$CONTAINER" mkdir -p /var/lib/devagent
++```
++
++说明：
++
++- `--network bridge` 是 Docker 默认值，不需要显式写。
++- `HOME` 已由镜像设置；`TZ` 不是必需项，需要固定日志时区时再加 `-e TZ=Asia/Shanghai`。
++- `--shm-size 64m` 建议保留，浏览器/Playwright 需要共享内存。
++- 不需要挂载训练数据、smoke 目录或 Gateway 代码。
++- 输入文件用 `docker cp` 写入。
++- `/path/to/tokenizer` 可以指向完整 HF 模型目录，Gateway 只读取 tokenizer 文件。
++- 挂载路径默认是 `/opt/qwen-tokenizer`；也可以改成其他路径，但要同步设置 `gateway.tokenizer_path` 或 `DEVAGENT_GATEWAY_TOKENIZER_PATH`。
++
++### 2.3 准备输入
++
++输入目录不固定，可以是容器内任意目录。下面默认使用 `/var/lib/devagent`，也可以改成其他路径：
++
++```bash
++WORK_DIR=${WORK_DIR:-/var/lib/devagent}
++
++docker exec -u 0 "$CONTAINER" mkdir -p "$WORK_DIR"
++docker cp /path/to/inputs/. "$CONTAINER:$WORK_DIR/"
++```
++
++容器内至少需要：
++
++```text
++$WORK_DIR/prepare_input.json
++$WORK_DIR/gui_input.json
++$WORK_DIR/ci_input.json
++```
++
++### 2.4 运行 prepare
++
++```bash
++docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR="$WORK_DIR" \
++  "$CONTAINER" devagent-prepare \
++    --input "$WORK_DIR/prepare_input.json" \
++    --out "$WORK_DIR/prepare.json"
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" cat "$WORK_DIR/prepare.json"
++docker exec "$CONTAINER" curl -sS http://127.0.0.1:18765/health
++```
++
++### 2.5 检查 Gateway 接口
++
++prepare 成功后就可以检查 Gateway，不需要等到 GUI/CI 结束。
++
++```bash
++for p in health sessions data trajectory; do
++  code=$(docker exec "$CONTAINER" \
++    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18765/$p")
++  echo "/$p -> $code"
++done
++```
++
++期望：
++
++```text
++/health     -> 200
++/sessions   -> 404
++/data       -> 404
++/trajectory -> 404
++```
++
++### 2.6 运行 GUI
++
++```bash
++timeout 4200 docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR="$WORK_DIR" \
++  -e DEVAGENT_POLL_TIMEOUT=3600 \
++  "$CONTAINER" devagent-gui \
++    --input "$WORK_DIR/gui_input.json" \
++    --out "$WORK_DIR/gui.json"
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" \
++  python3 -c "import json;d=json.load(open('$WORK_DIR/gui.json'));print(d.get('end_reason'),len(d.get('segments') or []),len(d.get('trajectories') or []))"
++```
++
++### 2.7 运行 CI
++
++```bash
++docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR="$WORK_DIR" \
++  "$CONTAINER" devagent-ci \
++    --input "$WORK_DIR/ci_input.json" \
++    --out "$WORK_DIR/ci.json"
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" \
++  python3 -c "import json;d=json.load(open('$WORK_DIR/ci.json'));print(d.get('ok'),d.get('partial',{}).get('status'),d.get('full',{}).get('status'),d.get('errors'))"
++```
++
++期望：
++
++```text
++True pass pass []
++```
++
++### 2.8 CI 结束后保存的文件
++
++CI 结束后，以下文件会保留在容器内；默认 `WORK_DIR=/var/lib/devagent`。
++
++| 路径 | 内容 |
++|---|---|
++| `$WORK_DIR/prepare.json` | prepare 结果，含 gateway_url、gateway_pid、env_id |
++| `$WORK_DIR/gui.json` | GUI 结果，含 end_reason、segments、trajectories |
++| `$WORK_DIR/ci.json` | CI 结果，含 partial/full 测试状态和输出 |
++| `$WORK_DIR/gateway.runtime.json` | Gateway 运行时配置 |
++| `$WORK_DIR/gateway.pid` | Gateway PID |
++| `$WORK_DIR/logs/prepare.log` | prepare 日志 |
++| `$WORK_DIR/logs/gui.log` | GUI 日志 |
++| `$WORK_DIR/logs/code-server.log` | code-server 日志 |
++| `$WORK_DIR/logs/gateway.log` | Gateway 日志 |
++| `$WORK_DIR/logs/ci.log` | CI 日志 |
++| `$WORK_DIR/gateway-trace/<session_id>/status.json` | 每个 session 的结束状态 |
++| `$WORK_DIR/gateway-trace/<session_id>/turns.jsonl` | 每轮 token 轨迹 |
++| `$WORK_DIR/gateway-trace/<session_id>/state.json` | 每个 session 的上下文状态 |
++| `$WORK_DIR/chrome-profile/` | GUI 使用的 Chrome profile 副本 |
++| `/testbed` | Agent 修改后的工作区，可用 `git -C /testbed diff` 查看 |
++
++查看改动和结果：
++
++```bash
++docker exec -u 0 "$CONTAINER" git -C /testbed diff
++docker exec -u 0 "$CONTAINER" cat "$WORK_DIR/ci.json"
++docker exec -u 0 "$CONTAINER" cat "$WORK_DIR/gui.json"
++```
++
++## 3. 详细接口约束
++
++### 3.1 prepare
++
++#### 接口形式
++
++- 命令：`devagent-prepare`
++- 系统路径：`/usr/local/bin/devagent-prepare`（已安装到 PATH）
++- 源码入口：`dev_agent/image/devagent_runtime/prepare.py`
++- 调用方式：在容器内直接执行，传入 `--input` 和 `--out`
++- 默认输入：`$DEVAGENT_WORK_DIR/prepare_input.json`
++- 默认输出：`$DEVAGENT_WORK_DIR/prepare.json`
++- 返回码：`0` 成功，`2` 输入字段缺失，`3` 执行失败
++
++调用样例：
++
++```bash
++WORK_DIR=/var/lib/devagent
++
++DEVAGENT_WORK_DIR="$WORK_DIR" devagent-prepare \
++  --input "$WORK_DIR/prepare_input.json" \
++  --out "$WORK_DIR/prepare.json"
++```
++
++`WORK_DIR` 可以换成任意容器内目录，但 prepare/gui/ci 要使用同一个目录，或者分别通过 `--input` / `--out` 指定路径。
++
++#### 输入：`prepare_input.json`
++
++```json
++{
++  "repo": "org/repo",
++  "base_commit": "<commit>",
++  "model_endpoint_url": "http://<model-host>:<port>/v1/completions",
++  "extra_info": {
++    "env": "<env-id>",
++    "test_patch": "<patch>"
++  }
++}
++```
++
++支持的字段：
++
++| 字段 | 类型 | 必填 | 说明 |
++|---|---|---|---|
++| `repo` | string | 是 | 仓库名 |
++| `base_commit` | string | 是 | 基础 commit |
++| `model_endpoint_url` | string | 是 | 完整推理接口地址，Gateway 原样使用，不拼接 |
++| `extra_info` | object | 是 | 额外信息 |
++| `extra_info.env` | string | 是 | 环境 ID |
++| `extra_info.test_patch` | string | 否 | 测试补丁 |
++| `extra_info` 其他键 | any | 否 | 当前 prepare 不读取 |
++
++说明：
++
++- `model_endpoint_url` 只需要传完整 URL，协议由 Gateway 自动探测。
++- `model_api_protocol`、模型名不需要填写。
++- Gateway 不读取模型权重，只读取 tokenizer 文件。
++
++#### 输出：`prepare.json`
++
++成功示例：
++
++```json
++{
++  "ok": true,
++  "workspace": "/testbed",
++  "actual_commit": "<commit>",
++  "env_id": "<env-id>",
++  "env_path": "/opt/envs/<env-id>",
++  "language": "python",
++  "test_framework": "pytest",
++  "gateway_url": "http://127.0.0.1:18765",
++  "gateway_pid": 12345,
++  "gateway_config_hash": "sha256...",
++  "model_endpoint_url": "http://<model-host>:<port>/v1/completions",
++  "reused": false,
++  "warnings": [],
++  "errors": [],
++  "log": "/var/lib/devagent/logs/prepare.log"
++}
++```
++
++`ok=false` 时：
++
++- 错误信息在 `prepare.json.errors` 数组中。
++- 详细日志在 `prepare.json.log` 指向的文件，默认 `$DEVAGENT_WORK_DIR/logs/prepare.log`。
++
++例如：
++
++```json
++"ok": false,
++"errors": ["missing_fields: model_endpoint_url"],
++"log": "/var/lib/devagent/logs/prepare.log"
++```
++
++字段说明：
++
++| 字段 | 类型 | 说明 |
++|---|---|---|
++| `ok` | bool | prepare 是否成功 |
++| `workspace` | string | 工作区路径 |
++| `actual_commit` | string | 实际 checkout 的 commit |
++| `env_id` | string | 环境 ID |
++| `env_path` | string | 环境目录 |
++| `language` | string | 语言 |
++| `test_framework` | string | 测试框架 |
++| `gateway_url` | string | GUI 使用的 Gateway 地址 |
++| `gateway_pid` | int | Gateway 进程 PID |
++| `gateway_config_hash` | string | Gateway 配置哈希，用于复用判断 |
++| `model_endpoint_url` | string | 本次使用的推理接口 |
++| `reused` | bool | 是否复用了旧 Gateway |
++| `warnings` | array | 警告 |
++| `errors` | array | 错误 |
++| `log` | string | prepare 日志路径 |
++
++#### 内部动作
++
++1. 校验 `repo`、`base_commit`、`extra_info.env`、`model_endpoint_url`。
++2. 准备 `/testbed`，执行 `git reset --hard <base_commit>` 和 `git clean -fd`，清除上一次 Agent 的修改。
++3. 如果 `extra_info.test_patch` 非空，应用 test patch。
++4. 根据 `env_id` 解析并物化 Python/Node 环境。
++5. 生成 `gateway.runtime.json`，计算 `config_hash`。
++6. 检查旧 Gateway：PID 存活、`/health` 返回 200、`config_hash` 一致时复用，不重启。
++7. 配置不一致或进程不存在时，停止旧 Gateway 并启动新 Gateway。
++8. 写 `prepare.json`，并写 `logs/prepare.log`、`logs/gateway.log`。
++
++与后续接口的关系：
++
++- `devagent-gui` 使用 `prepare.json.gateway_url` 和 `env_id`。
++- `devagent-ci` 使用 `prepare.json.env_id`。
++- Gateway 的 `gateway.runtime.json`、PID、trace 目录由本次 prepare 建立。
++
++### 3.2 gui
++
++#### 接口形式
++
++- 命令：`devagent-gui`
++- 系统路径：`/usr/local/bin/devagent-gui`（已安装到 PATH）
++- 源码入口：`dev_agent/image/devagent_runtime/gui.py`
++- 调用方式：在容器内直接执行，传入 `--input` 和 `--out`
++- 默认输入：`$DEVAGENT_WORK_DIR/gui_input.json`
++- 默认输出：`$DEVAGENT_WORK_DIR/gui.json`
++- 返回码：`0` 成功，`2` 输入字段缺失，`3` prepare 结果缺失，`4` 执行失败
++
++调用样例：
++
++```bash
++WORK_DIR=/var/lib/devagent
++
++DEVAGENT_WORK_DIR="$WORK_DIR" devagent-gui \
++  --input "$WORK_DIR/gui_input.json" \
++  --out "$WORK_DIR/gui.json"
++```
++
++#### 输入：`gui_input.json`
++
++```json
++{
++  "messages": [{"role": "user", "content": "task text"}],
++  "workspace": "/testbed"
++}
++```
++
++| 字段 | 必填 | 说明 |
++|---|---|---|
++| `messages` | 是 | 初始对话/任务 |
++| `workspace` | 是 | 工作区路径 |
++| `proxy_url` | 否 | 兼容字段；正常流程使用 `prepare.json.gateway_url` |
++
++#### 输出：`gui.json`
++
++```json
++{
++  "ok": true,
++  "plugin_session_id": "<session-id>",
++  "end_reason": "finish|timeout|error",
++  "segments": [],
++  "trajectories": [],
++  "diagnostics": {},
++  "errors": []
++}
++```
++
++| 字段 | 说明 |
++|---|---|
++| `ok` | GUI 是否正常完成 |
++| `plugin_session_id` | 插件会话 ID |
++| `end_reason` | `finish` / `timeout` / `error` / `max_decisions` |
++| `segments` | assistant 输出片段，含 token ids、logprobs、prompt token ids |
++| `trajectories` | 训练用轨迹，含 response mask |
++| `diagnostics` | code-server 端口、日志目录等 |
++| `errors` | 错误列表 |
++
++`ok=false` 时：
++
++- 结束原因在 `gui.json.end_reason`。
++- 错误信息在 `gui.json.errors`。
++- 详细日志在 `$DEVAGENT_WORK_DIR/logs/gui.log` 和 `$DEVAGENT_WORK_DIR/logs/code-server.log`。
++
++例如：
++
++```json
++"ok": false,
++"end_reason": "timeout",
++"errors": []
++```
++
++#### 内部动作
++
++1. 读 `prepare.json.gateway_url`。
++2. 复制 `/usr/chrome-persistent-data` 到工作 profile 目录（默认 `copy`）。
++3. 写 code-server `settings.json` 和插件 `globalState`：
++   - `localHostConfig.backendHost = gateway_url`
++   - YOLO / 自动审批 / 后台终端
++4. 启动 code-server 和 DevAgent 插件。
++5. 提交任务，读取插件 `session_id`。
++6. 读取 Gateway trace：
++   - `turns.jsonl` 收集 token 轨迹
++   - `status.json` 只用于 `error`
++7. 轮询插件 `ui_messages.json`：
++   - 出现 `ask: completion_result` 认为插件已完成收尾
++   - GUI 写最终 `status=finish`，`finished_by=gui`
++8. 收到 `decision` 时自动发送“继续、不要问用户”。
++9. 写 `gui.json`。
++
++### 3.3 ci
++
++#### 接口形式
++
++- 命令：`devagent-ci`
++- 系统路径：`/usr/local/bin/devagent-ci`（已安装到 PATH）
++- 源码入口：`dev_agent/image/devagent_runtime/ci.py`
++- 调用方式：在容器内直接执行，传入 `--input` 和 `--out`
++- 默认输入：`$DEVAGENT_WORK_DIR/ci_input.json`
++- 默认输出：`$DEVAGENT_WORK_DIR/ci.json`
++- 返回码：`0` 执行完成，`2` 输入字段缺失，`3` prepare 结果缺失，`5` 执行失败
++
++调用样例：
++
++```bash
++WORK_DIR=/var/lib/devagent
++
++DEVAGENT_WORK_DIR="$WORK_DIR" devagent-ci \
++  --input "$WORK_DIR/ci_input.json" \
++  --out "$WORK_DIR/ci.json"
++```
++
++#### 输入：`ci_input.json`
++
++```json
++{
++  "workspace": "/testbed",
++  "FAIL_TO_PASS": ["tests/example.py::test_case"],
++  "PASS_TO_PASS": ["tests/example.py::test_pass"],
++  "timeout": 600
++}
++```
++
++| 字段 | 必填 | 说明 |
++|---|---|---|
++| `workspace` | 是 | 工作区路径 |
++| `FAIL_TO_PASS` | 是 | 必须通过的失败测试 |
++| `PASS_TO_PASS` | 否 | 回归测试 |
++| `timeout` | 否 | 单组命令超时秒数 |
++
++#### 输出：`ci.json`
++
++```json
++{
++  "ok": true,
++  "partial": {
++    "status": "pass",
++    "cmd": "...",
++    "exit_code": 0,
++    "duration_sec": 0.1,
++    "stdout_tail": "...",
++    "stderr_tail": "",
++    "details": []
++  },
++  "full": {
++    "status": "pass"
++  },
++  "env_id": "<env-id>",
++  "venv_path": "/opt/envs/<env-id>/venv",
++  "errors": []
++}
++```
++
++| 字段 | 说明 |
++|---|---|
++| `ok` | CI 是否执行成功 |
++| `partial` | `FAIL_TO_PASS` 结果 |
++| `full` | `PASS_TO_PASS` 结果 |
++| `env_id` / `venv_path` | 环境信息 |
++| `errors` | 错误列表 |
++
++`partial` / `full` 的 `status` 取值：`pass`、`fail`、`timeout`、`error`、`skipped`。
++
++`ok=false` 时：
++
++- 总体错误在 `ci.json.errors`。
++- 测试失败细节在 `partial` / `full` 的 `status`、`stdout_tail`、`stderr_tail`。
++- 详细日志在 `$DEVAGENT_WORK_DIR/logs/ci.log`。
++
++例如：
++
++```json
++"ok": false,
++"partial": {"status": "fail"},
++"full": {"status": "pass"},
++"errors": []
++```
++
++#### 内部动作
++
++1. 校验 `workspace` 和 `FAIL_TO_PASS`。
++2. 读 `prepare.json.env_id`，定位预构建环境。
++3. 生成测试命令：
++   - Python/pytest 按文件聚合
++   - Maven/Gradle 按测试类/名称
++   - 其他框架走 `translate`
++4. 分别跑 `FAIL_TO_PASS`（partial）和 `PASS_TO_PASS`（full）。
++5. 汇总退出码、耗时、stdout/stderr tail。
++6. 写 `ci.json`。
++
++CI 不再根据 `gui.end_reason != finish` 跳过测试；只要工作区有修改就会执行。
++
++## 4. 镜像类配置文件说明
++
++### 4.1 `image.yaml`
++
++配置文件位置：
++
++```text
++/opt/devagent/config/image.yaml
++```
++
++路径可用 `DEVAGENT_IMAGE_CONFIG` 覆盖。
++
++配置优先级：
++
++```text
++环境变量 > image.yaml > 代码默认值
++```
++
++#### 4.1.1 `paths`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `paths.work_dir` | `/var/lib/devagent` | 输入、输出、日志、trace 根目录 |
++| `paths.testbed` | `/testbed` | Agent 工作区 |
++| `paths.repos_root` | `/repos` | repo 缓存根目录 |
++| `paths.envs_root` | `/opt/envs` | 预构建环境根目录 |
++| `paths.worklist` | `/home/ai-user/solidify-worklist.json` | 环境清单 |
++| `paths.run_case` | `/home/ai-user/run_case.py` | 环境准备/测试辅助脚本 |
++
++相关环境变量：`DEVAGENT_WORK_DIR`、`DEVAGENT_TESTBED`、`DEVAGENT_REPOS_ROOT`、`DEVAGENT_ENVS_ROOT`、`DEVAGENT_WORKLIST`、`DEVAGENT_RUN_CASE`。
++
++#### 4.1.2 `code_server`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `code_server.bin` | `/usr/lib/code-server/bin/code-server` | code-server 可执行文件 |
++| `code_server.port` | `9000` | GUI 优先使用的端口；被占用时自动递增 |
++| `code_server.home` | `/home/ai-user` | code-server HOME |
++| `code_server.extensions_dir` | `/home/ai-user/.local/share/code-server/extensions` | 插件目录 |
++| `code_server.user_data_dir` | `/var/lib/devagent/code-server` | code-server 用户数据目录 |
++
++相关环境变量：`DEVAGENT_CODE_SERVER_BIN`、`DEVAGENT_CODE_SERVER_PORT`、`DEVAGENT_CODE_SERVER_HOME`、`DEVAGENT_CODE_SERVER_USER_DATA`、`DEVAGENT_EXTENSIONS_DIR`。
++
++#### 4.1.3 `gateway`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `gateway.host` | `127.0.0.1` | Gateway 监听地址 |
++| `gateway.port` | `18765` | Gateway 监听端口 |
++| `gateway.runtime_config` | `/var/lib/devagent/gateway.runtime.json` | prepare 生成的运行时配置 |
++| `gateway.tokenizer_path` | `/opt/qwen-tokenizer` | tokenizer 目录；可指向完整 HF 模型目录 |
++| `gateway.system_prompt_file` | `/opt/devagent/config/system_prompt.txt` | system prompt 文件 |
++| `gateway.max_tokens` | `4096` | 单次生成上限，Gateway 会动态收紧 |
++| `gateway.max_model_len` | `16384` | 必须与后端 `--max-model-len` 一致 |
++| `gateway.backend_timeout` | `300` | 调用后端超时秒数 |
++| `gateway.trace_dir` | `/var/lib/devagent/gateway-trace` | trace 目录 |
++| `gateway.reuse_if_same` | `true` | 相同配置时复用 Gateway |
++
++相关环境变量：`DEVAGENT_GATEWAY_CONFIG`、`DEVAGENT_GATEWAY_TRACE_DIR`、`DEVAGENT_GATEWAY_TOKENIZER_PATH`、`DEVAGENT_GATEWAY_SYSTEM_PROMPT_FILE`。
++
++#### 4.1.4 `browser`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `browser.profile_dir` | `/usr/chrome-persistent-data` | 默认 Chrome profile |
++| `browser.profile_mode` | `copy` | `copy` 或 `direct` |
++| `browser.profile_copy_dir` | `/var/lib/devagent/chrome-profile` | copy 模式副本目录 |
++| `browser.headless` | `true` | 是否无头浏览器 |
++| `browser.viewport` | `[1920, 1080]` | 浏览器窗口大小 |
++| `browser.args` | 见 image.yaml | Chromium 启动参数 |
++
++#### 4.1.5 `plugin`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `plugin.local_host_config.backendHost` | 运行时自动 | 替换为 `prepare.json.gateway_url` |
++| `plugin.local_host_config.portalBackendHost` | `auto` | `auto` 时使用 gateway_url |
++| `plugin.local_host_config.apiMcpmarketEndpoint` | 空 | MCP market 地址 |
++| `plugin.global_state` | 见示例 | 写入插件 globalState，任意键，嵌套对象 merge |
++| `plugin.settings_json` | 见示例 | 写入 code-server `User/settings.json` |
++
++关键 globalState：
++
++```yaml
++plugin:
++  global_state:
++    yoloModeToggled: true
++    vscodeTerminalExecutionMode: backgroundExec
++    maxConsecutiveMistakes: 100
++    autoApprovalSettings:
++      version: 1
++      enableNotifications: false
++      actions:
++        readFiles: true
++        editFiles: true
++        executeSafeCommands: true
++        executeAllCommands: true
++        useBrowser: false
++        useMcp: false
++```
++
++说明：
++
++- YOLO 开启后，插件不等待审批。
++- `maxConsecutiveMistakes` 提高模型格式错误时的容忍次数。
++- 镜像构建时 `patch_plugin.py` 会把 YOLO 和自动审批写入插件 bundle 默认值。
++
++#### 4.1.6 `runtime`
++
++| 参数 | 默认值 | 说明 |
++|---|---|---|
++| `runtime.poll_timeout` | `3600` | GUI 等待结束秒数；`0` 表示不超时 |
++| `runtime.poll_interval` | `2` | GUI 轮询间隔 |
++| `runtime.max_decisions` | `5` | 自动回答 follow-up 的最大次数 |
++| `runtime.ci_timeout` | `600` | 单组 CI 命令超时秒数 |
++
++相关环境变量：`DEVAGENT_POLL_TIMEOUT`、`DEVAGENT_POLL_INTERVAL`、`DEVAGENT_MAX_DECISIONS`、`DEVAGENT_CI_TIMEOUT`。
++
++### 4.2 `gateway.runtime.json`
++
++由 prepare 生成，关键字段：
++
++| 字段 | 说明 |
++|---|---|
++| `model_endpoint_url` | 完整推理接口 |
++| `host` / `port` | Gateway 监听地址 |
++| `tokenizer_path` | tokenizer 路径 |
++| `system_prompt_file` | system prompt 文件 |
++| `max_tokens` | 生成上限 |
++| `max_model_len` | 后端上下文上限 |
++| `backend_timeout` | 后端超时 |
++| `trace_dir` | trace 目录 |
++| `config_hash` | 复用判断哈希 |
++
++### 4.3 `gateway-trace`
++
++```text
++/var/lib/devagent/gateway-trace/<session_id>/
++  state.json
++  turns.jsonl
++  status.json
++```
++
++`turns.jsonl` 每行：
++
++```json
++{
++  "turn": 1,
++  "protocol": "vllm_completions",
++  "trajectory_level": "token",
++  "prompt_token_ids": [],
++  "response_token_ids": [],
++  "response_logprobs": [],
++  "content": "..."
++}
++```
++
++### 4.4 已知限制
++
++1. `openai_chat` 没有原生 token ids/logprobs；训练需要 token 级轨迹时必须使用 vLLM completions 接口。
++2. GUI 可能因为模型长时间不调用 `attempt_completion` 而 `timeout`；CI 不再因此跳过。
++3. Gateway 只在进程内缓存协议探测结果；重启后重新探测。
+diff --git a/dev_agent/image/VERIFY_RUNBOOK.md b/dev_agent/image/VERIFY_RUNBOOK.md
+new file mode 100644
+index 0000000..133657a
+--- /dev/null
++++ b/dev_agent/image/VERIFY_RUNBOOK.md
+@@ -0,0 +1,316 @@
++# DevAgent 全流程验证手册
++
++本文验证：
++
++```text
++prepare -> gui -> ci
++```
++
++Gateway 已内置在镜像中，不需要额外准备 Gateway 代码。
++
++## 0. 变量约定
++
++先按实际环境替换以下变量。文档其余命令都使用这些变量，不绑定固定机器、路径或容器名。
++
++```bash
++IMAGE_DIR=/path/to/dev_agent/image
++CONTAINER=devagent-verify
++IMAGE_NAME=kylin-swe-sandbox:v10.1
++WORK_DIR=/var/lib/devagent
++
++MODEL_ENDPOINT_URL=http://<model-host>:<port>/v1/completions
++TOKENIZER_DIR=/path/to/tokenizer
++DATA_JSONL=/path/to/train.jsonl
++INPUT_DIR=/path/to/devagent-inputs
++```
++
++说明：
++
++- `MODEL_ENDPOINT_URL` 是完整推理接口地址，Gateway 原样使用，不拼接。
++- `TOKENIZER_DIR` 是 tokenizer 目录；如果直接用完整 HF 模型目录也可以，Gateway 只读取 tokenizer 文件，不读取模型权重。
++- `TOKENIZER_DIR` 不要求必须是某个固定名字，也不要求一定挂到 `/opt/qwen-tokenizer`。挂载路径要和 `gateway.tokenizer_path` 一致；也可以设置环境变量 `DEVAGENT_GATEWAY_TOKENIZER_PATH`。
++- `DATA_JSONL` 是训练数据 JSONL。
++- `INPUT_DIR` 用来存放生成的 `prepare_input.json`、`gui_input.json`、`ci_input.json`。
++- `WORK_DIR` 是输入、输出、日志所在的容器内目录；默认 `/var/lib/devagent`，可以改成任意容器路径。
++- 如果宿主机上有多个 agent 共用容器，请使用独有 `CONTAINER` 名称，不要删除别人的容器。
++
++## 1. 前置条件
++
++- 模型服务已启动，`MODEL_ENDPOINT_URL` 可访问。
++- 模型建议 `--max-model-len 16384` 或更大。
++- `TOKENIZER_DIR` 可被 docker 挂载。
++- `DATA_JSONL` 中每条数据包含 `repo`、`base_commit`、`extra_info`。
++- 宿主机可执行 `docker`；没有 docker 权限时使用 `sudo docker`。
++
++## 2. 构建镜像
++
++镜像有两种构建方式：基于已加载的基础镜像，或基于基础镜像 tar 包。两种方式都在 `$IMAGE_DIR` 下执行 `build.sh`。
++
++### 2.1 方式 A：基于已有镜像
++
++宿主机上已经有基础镜像，例如 `kylin-swe-sandbox:v10`：
++
++```bash
++cd "$IMAGE_DIR"
++
++BASE_IMAGE=kylin-swe-sandbox:v10 \
++OUT_IMAGE=kylin-swe-sandbox:v10.1 \
++bash build.sh
++```
++
++如果当前用户没有 docker 权限：
++
++```bash
++sudo BASE_IMAGE=kylin-swe-sandbox:v10 \
++  OUT_IMAGE=kylin-swe-sandbox:v10.1 \
++  bash build.sh
++```
++
++### 2.2 方式 B：基于 tar 包
++
++基础镜像以 tar 包形式提供，`build.sh` 会先执行 `docker load`，再使用 `BASE_IMAGE_TAG` 作为构建基础：
++
++```bash
++cd "$IMAGE_DIR"
++
++BASE_IMAGE=/path/to/kylin-swe-sandbox-v10.tar \
++BASE_IMAGE_TAG=kylin-swe-sandbox:v10 \
++OUT_IMAGE=kylin-swe-sandbox:v10.1 \
++bash build.sh
++```
++
++说明：
++
++- `BASE_IMAGE` 以 `.tar` 结尾时，`build.sh` 会自动加载 tar。
++- `BASE_IMAGE_TAG` 必须与 tar 内镜像的 tag 一致。
++- 如果不传 `OUT_IMAGE`，默认输出 `kylin-swe-sandbox:v10.1`。
++- 每次构建都基于原始 v10，不会基于 v10.1 递归构建。
++
++期望镜像：
++
++```text
++kylin-swe-sandbox:v10.1
++```
++
++镜像内包含：
++
++- `/opt/devagent/devagent_runtime`
++- `/opt/devagent/devagent_gateway`
++- `/opt/devagent/config/image.yaml`
++- `/opt/devagent/config/system_prompt.txt`
++
++## 3. 启动验证容器
++
++先确认 `$CONTAINER` 没被占用。不要直接删除正在被其他 agent 使用的容器。
++
++```bash
++docker run -d --name "$CONTAINER" \
++  --shm-size 64m \
++  -v "$TOKENIZER_DIR:/opt/qwen-tokenizer:ro" \
++  "$IMAGE_NAME"
++
++docker exec -u 0 "$CONTAINER" mkdir -p "$WORK_DIR"
++```
++
++说明：
++
++- `--network bridge` 是 Docker 默认值，不需要显式写。
++- `HOME` 已由镜像设置；`TZ` 不是必需项，需要固定日志时区时再加 `-e TZ=Asia/Shanghai`。
++- `--shm-size 64m` 建议保留，浏览器/Playwright 需要共享内存。
++- 不要挂载训练数据、smoke 目录或 Gateway 代码。
++- 输入文件通过 `docker cp` 写入。
++- 新镜像设置了 `CMD ["sleep", "infinity"]`。基础 `/entrypoint.sh` 仍会执行 `fixuid` / `entrypoint.d`，但不会启动 9000/8080；GUI 会自己启动 code-server。
++
++## 4. 生成输入
++
++```bash
++python3 "$IMAGE_DIR/smoke/make_inputs.py" \
++  --data "$DATA_JSONL" \
++  --index 0 \
++  --work-dir "$INPUT_DIR" \
++  --model-endpoint-url "$MODEL_ENDPOINT_URL"
++```
++
++复制到容器：
++
++```bash
++docker cp "$INPUT_DIR/." "$CONTAINER:/var/lib/devagent/"
++```
++
++确认：
++
++```bash
++docker exec -u 0 "$CONTAINER" cat /var/lib/devagent/prepare_input.json
++```
++
++必须包含：
++
++```json
++"model_endpoint_url": "http://<model-host>:<port>/v1/completions"
++```
++
++不需要 `model_api_protocol`，也不需要模型名。Gateway 首次请求时自动探测协议。
++
++## 5. 跑 prepare
++
++```bash
++docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR=/var/lib/devagent \
++  "$CONTAINER" devagent-prepare \
++    --input /var/lib/devagent/prepare_input.json \
++    --out /var/lib/devagent/prepare.json
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" cat /var/lib/devagent/prepare.json
++docker exec "$CONTAINER" curl -sS http://127.0.0.1:18765/health
++```
++
++期望：
++
++- `prepare.json.ok == true`
++- 有 `gateway_url`、`gateway_pid`、`reused`
++- `/health` 返回 200
++
++### 复用验证
++
++再次执行同一命令：
++
++```bash
++docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR=/var/lib/devagent \
++  "$CONTAINER" devagent-prepare \
++    --input /var/lib/devagent/prepare_input.json \
++    --out /var/lib/devagent/prepare.json
++```
++
++相同 `model_endpoint_url`、tokenizer、prompt、限制时：
++
++- `prepare.json.reused == true`
++- `/health.pid` 不变
++
++修改 `model_endpoint_url` 后：
++
++- `reused == false`
++- `/health.pid` 变化
++
++## 6. 检查 Gateway 接口
++
++```bash
++for p in health sessions data trajectory; do
++  code=$(docker exec "$CONTAINER" \
++    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18765/$p")
++  echo "/$p -> $code"
++done
++```
++
++期望：
++
++```text
++/health     -> 200
++/sessions   -> 404
++/data       -> 404
++/trajectory -> 404
++```
++
++注意：`/data` 是 POST 接口，已删除；GET 返回 404。
++
++## 7. 跑 GUI
++
++```bash
++timeout 4200 docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR=/var/lib/devagent \
++  -e DEVAGENT_POLL_TIMEOUT=3600 \
++  "$CONTAINER" devagent-gui \
++    --input /var/lib/devagent/gui_input.json \
++    --out /var/lib/devagent/gui.json
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" \
++  python3 -c "import json;d=json.load(open('/var/lib/devagent/gui.json'));print(d.get('end_reason'),len(d.get('segments') or []),len(d.get('trajectories') or []))"
++```
++
++说明：
++
++- YOLO 默认开启，工具不应长时间停在审批。
++- 如果弹出“仍然继续”，这是插件 `mistake_limit_reached`，不是审批。
++- GUI 读取 Gateway `turns.jsonl`，并等待插件 `ui_messages.json` 出现 `ask: completion_result`。
++- 插件 `completion_result` 出现后，GUI 才写最终 `status=finish` 和 `gui.json.end_reason=finish`。
++- `gui.end_reason` 可能是 `timeout`；CI 不再因此跳过，继续跑下一步。
++
++## 8. 跑 CI
++
++```bash
++docker exec -u 0 \
++  -e DEVAGENT_WORK_DIR=/var/lib/devagent \
++  "$CONTAINER" devagent-ci \
++    --input /var/lib/devagent/ci_input.json \
++    --out /var/lib/devagent/ci.json
++```
++
++检查：
++
++```bash
++docker exec -u 0 "$CONTAINER" \
++  python3 -c "import json;d=json.load(open('/var/lib/devagent/ci.json'));print(d.get('ok'),d.get('partial',{}).get('status'),d.get('full',{}).get('status'),d.get('errors'))"
++```
++
++期望：
++
++```text
++True pass pass []
++```
++
++如果 GUI 是 `timeout` 但 Agent 已经改了代码，CI 仍然会执行测试。
++
++## 9. 手工验证 Gateway
++
++```bash
++docker exec "$CONTAINER" curl -sS http://127.0.0.1:18765/health
++```
++
++返回应包含：
++
++```json
++{
++  "status": "ok",
++  "protocol": "vllm_completions",
++  "protocol_detected": true,
++  "trajectory_level": "token"
++}
++```
++
++如果是 `pending`，说明还没有真实请求；发起一次 `generate/v3` 后会探测。
++
++## 10. 常见问题
++
++| 现象 | 原因 | 处理 |
++|---|---|---|
++| prepare 报 `missing_model_endpoint_url` | 输入没传完整接口 | 在 `prepare_input.json` 增加 `model_endpoint_url` |
++| Gateway 起不来 | tokenizer 路径不存在或端口占用 | 看 `/var/lib/devagent/logs/gateway.log` |
++| `/health` 连不上 | Gateway 没启动 | 重跑 prepare，检查 PID 文件 |
++| 探测返回 502 | 三种协议都失败 | 看响应里的 `attempts`，检查接口和 tokenizer |
++| GUI 卡“仍然继续” | 模型连续输出非法工具调用 | 看 Gateway/GUI 日志，必要时重跑 |
++| GUI timeout | 模型长时间未 `attempt_completion` | CI 仍会跑；看 CI 结果 |
++| CI fail | Agent 补丁不对 | 看 `ci.json.partial/full.stdout_tail` |
++| YOLO 被关闭 | remote config `yoloModeAllowed=false` | 检查插件日志和 remote config |
++| 9000 被占用 | 旧镜像/旧容器 entrypoint 启动了 code-server | 重建新镜像容器；新镜像使用 `ENTRYPOINT []` + `CMD sleep infinity` |
++
++## 11. 验收清单
++
++- [ ] `kylin-swe-sandbox:v10.1` 构建成功
++- [ ] 镜像内存在 `/opt/devagent/devagent_gateway`
++- [ ] Gateway 只有 `generate/v3` + `/health`
++- [ ] prepare 成功启动 Gateway
++- [ ] 相同配置二次 prepare 复用 Gateway
++- [ ] GUI 使用 `/usr/chrome-persistent-data` 副本
++- [ ] 插件配置来自 `image.yaml`
++- [ ] YOLO 开启，工具不长时间等待审批
++- [ ] GUI 不再调用 `/data`、`/sessions/metadata`
++- [ ] CI partial/full 为 pass
++- [ ] `/sessions`、`/data`、`/trajectory` 返回 404
+diff --git a/dev_agent/image/bin/devagent-ci b/dev_agent/image/bin/devagent-ci
+new file mode 100755
+index 0000000..823cf07
+--- /dev/null
++++ b/dev_agent/image/bin/devagent-ci
+@@ -0,0 +1,4 @@
++#!/bin/sh
++set -eu
++export PYTHONPATH="/opt/devagent${PYTHONPATH:+:$PYTHONPATH}"
++exec python3 -m devagent_runtime ci "$@"
+diff --git a/dev_agent/image/bin/devagent-gui b/dev_agent/image/bin/devagent-gui
+new file mode 100755
+index 0000000..8689b0e
+--- /dev/null
++++ b/dev_agent/image/bin/devagent-gui
+@@ -0,0 +1,8 @@
++#!/bin/sh
++set -eu
++export PYTHONPATH="/opt/devagent${PYTHONPATH:+:$PYTHONPATH}"
++PYTHON_BIN="/home/ai-user/runtime-venv/bin/python"
++if [ ! -x "$PYTHON_BIN" ]; then
++  PYTHON_BIN="python3"
++fi
++exec "$PYTHON_BIN" -m devagent_runtime gui "$@"
+diff --git a/dev_agent/image/bin/devagent-mock-proxy b/dev_agent/image/bin/devagent-mock-proxy
+new file mode 100755
+index 0000000..b0663c6
+--- /dev/null
++++ b/dev_agent/image/bin/devagent-mock-proxy
+@@ -0,0 +1,4 @@
++#!/bin/sh
++set -eu
++export PYTHONPATH="/opt/devagent${PYTHONPATH:+:$PYTHONPATH}"
++exec python3 -m devagent_mock_proxy.mock_proxy "$@"
+diff --git a/dev_agent/image/bin/devagent-prepare b/dev_agent/image/bin/devagent-prepare
+new file mode 100755
+index 0000000..149e980
+--- /dev/null
++++ b/dev_agent/image/bin/devagent-prepare
+@@ -0,0 +1,4 @@
++#!/bin/sh
++set -eu
++export PYTHONPATH="/opt/devagent${PYTHONPATH:+:$PYTHONPATH}"
++exec python3 -m devagent_runtime prepare "$@"
+diff --git a/dev_agent/image/build.sh b/dev_agent/image/build.sh
+new file mode 100755
+index 0000000..8969c32
+--- /dev/null
++++ b/dev_agent/image/build.sh
+@@ -0,0 +1,21 @@
++#!/bin/sh
++set -eu
++
++BASE_IMAGE=${BASE_IMAGE:-kylin-swe-sandbox:v10}
++BASE_IMAGE_TAG=${BASE_IMAGE_TAG:-kylin-swe-sandbox:v10}
++OUT_IMAGE=${OUT_IMAGE:-kylin-swe-sandbox:v10.1}
++DOCKER=${DOCKER:-docker}
++
++case "$BASE_IMAGE" in
++  *.tar)
++    $DOCKER load -i "$BASE_IMAGE"
++    BASE_IMAGE="$BASE_IMAGE_TAG"
++    ;;
++esac
++
++cd "$(dirname "$0")"
++$DOCKER build \
++  --platform linux/arm64 \
++  --build-arg BASE_IMAGE="$BASE_IMAGE" \
++  -t "$OUT_IMAGE" \
++  .
+diff --git a/dev_agent/image/config/image.yaml b/dev_agent/image/config/image.yaml
+new file mode 100644
+index 0000000..e4276d3
+--- /dev/null
++++ b/dev_agent/image/config/image.yaml
+@@ -0,0 +1,65 @@
++paths:
++  work_dir: /var/lib/devagent
++  testbed: /testbed
++  repos_root: /repos
++  envs_root: /opt/envs
++  worklist: /home/ai-user/solidify-worklist.json
++  run_case: /home/ai-user/run_case.py
++
++code_server:
++  bin: /usr/lib/code-server/bin/code-server
++  port: 9000
++  home: /home/ai-user
++  extensions_dir: /home/ai-user/.local/share/code-server/extensions
++  user_data_dir: /var/lib/devagent/code-server
++
++gateway:
++  host: 127.0.0.1
++  port: 18765
++  runtime_config: /var/lib/devagent/gateway.runtime.json
++  tokenizer_path: /opt/qwen-tokenizer
++  system_prompt_file: /opt/devagent/config/system_prompt.txt
++  max_tokens: 4096
++  max_model_len: 16384
++  backend_timeout: 300
++  trace_dir: /var/lib/devagent/gateway-trace
++  reuse_if_same: true
++
++browser:
++  profile_dir: /usr/chrome-persistent-data
++  profile_mode: copy
++  profile_copy_dir: /var/lib/devagent/chrome-profile
++  headless: true
++  viewport: [1920, 1080]
++  args:
++    - --no-sandbox
++    - --disable-blink-features=AutomationControlled
++    - --disable-gpu
++    - --disable-dev-shm-usage
++
++plugin:
++  local_host_config:
++    portalBackendHost: auto
++    apiMcpmarketEndpoint: ""
++  global_state:
++    yoloModeToggled: true
++    vscodeTerminalExecutionMode: backgroundExec
++    maxConsecutiveMistakes: 100
++    autoApprovalSettings:
++      version: 1
++      enableNotifications: false
++      actions:
++        readFiles: true
++        editFiles: true
++        executeSafeCommands: true
++        executeAllCommands: true
++        useBrowser: false
++        useMcp: false
++  settings_json:
++    security.workspace.trust.enabled: false
++
++runtime:
++  poll_timeout: 3600
++  poll_interval: 2
++  max_decisions: 5
++  ci_timeout: 600
+diff --git a/dev_agent/image/config/system_prompt.txt b/dev_agent/image/config/system_prompt.txt
+new file mode 100644
+index 0000000..d3447dd
+--- /dev/null
++++ b/dev_agent/image/config/system_prompt.txt
+@@ -0,0 +1,23 @@
++You are DevAgent in /testbed. Use exactly one tool per message; output only the XML tool call, no prose.
++
++<read_file><path>relative</path><line_range>[start,end]</line_range></read_file>
++<search_files><path>relative_dir</path><regex>regex</regex><file_pattern>*.py</file_pattern></search_files>
++<list_files><path>relative</path><recursive>true</recursive></list_files>
++<replace_in_file><path>relative</path><diff>
++------- SEARCH
++old text
++=======
++new text
+++++++++ REPLACE
++</diff></replace_in_file>
++<write_to_file><path>relative</path><content>full content</content></write_to_file>
++<execute_command><command>grep -n "symbol" path/to/file.py</command><requires_approval>false</requires_approval></execute_command>
++<attempt_completion><result>summary</result></attempt_completion>
++
++Paths are relative to /testbed. Search/read before editing. Never edit tests.
++Use grep -n to locate exact lines, then read only 40-80 lines around them. Do not re-read the same range.
++Edit immediately after locating the target. Run the targeted test once; if it passes, call <attempt_completion> immediately. Do not keep exploring or start over after editing.
++If a default False cannot distinguish "unset", change the default to None and compare with `is None`.
++Do not ask the user. One complete tool call per message.
++After </think>, the next text must start with a tool opening tag and end with its matching closing tag.
++Never output a closing tag alone. If a tool fails, change arguments instead of repeating it.
+diff --git a/dev_agent/image/devagent_gateway/__init__.py b/dev_agent/image/devagent_gateway/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/dev_agent/image/devagent_gateway/app.py b/dev_agent/image/devagent_gateway/app.py
+new file mode 100644
+index 0000000..340a952
+--- /dev/null
++++ b/dev_agent/image/devagent_gateway/app.py
+@@ -0,0 +1,398 @@
++from __future__ import annotations
++
++import json
++import re
++import time
++import uuid
++from typing import Any, AsyncGenerator, Dict, List
++
++import httpx
++from fastapi import FastAPI, HTTPException, Request
++from fastapi.responses import JSONResponse, StreamingResponse
++from pydantic import BaseModel, Field
++
++from . import detect, sessions
++from .runtime import get_tokenizer, load_runtime, normalize_message, system_prompt, text_content
++
++app = FastAPI(title="DevAgent Gateway", version="3.0.0")
++
++
++class GenerateRequest(BaseModel):
++    messages: List[Dict[str, Any]] = Field(default_factory=list)
++    modelName: str | None = None
++    model: str | None = None
++
++
++def _without_fenced_code(text: str) -> str:
++    return re.sub(r"```.*?```", "", text or "", flags=re.DOTALL)
++
++
++def _has_complete_block(text: str, tag: str) -> bool:
++    return re.search(rf"<{tag}>.*?</{tag}>", _without_fenced_code(text), re.DOTALL) is not None
++
++
++def _end_tool(text: str) -> str | None:
++    text = _without_fenced_code(text)
++    if re.search(
++        r"<attempt_completion>\s*<result>.*?</result>.*?</attempt_completion>",
++        text or "",
++        re.DOTALL,
++    ):
++        return "finish"
++    if re.search(
++        r"<ask_followup_question>\s*<question>.*?</question>.*?</ask_followup_question>",
++        text or "",
++        re.DOTALL,
++    ):
++        return "decision"
++    return None
++
++
++_TOOL_TAGS = (
++    "read_file",
++    "search_files",
++    "list_files",
++    "replace_in_file",
++    "write_to_file",
++    "execute_command",
++    "attempt_completion",
++    "ask_followup_question",
++)
++
++
++def _has_valid_tool_call(text: str) -> bool:
++    return any(_has_complete_block(text, tag) for tag in _TOOL_TAGS)
++
++
++def _is_duplicate(messages: List[Dict[str, str]], candidate: Dict[str, str]) -> bool:
++    for item in reversed(messages[-12:]):
++        if item.get("role") == candidate.get("role") and item.get("content") == candidate.get("content"):
++            return True
++    return False
++
++
++def _merge_messages(session: Dict[str, Any], incoming: List[Dict[str, Any]]) -> List[Dict[str, str]]:
++    canonical: List[Dict[str, str]] = [
++        item
++        for item in session.get("canonical_messages", [])
++        if item.get("role") != "system"
++        and (item.get("role") != "assistant" or _has_valid_tool_call(item.get("content", "")))
++    ]
++    for message in incoming:
++        normalized = normalize_message(message)
++        if normalized["role"] == "system" or not normalized["content"].strip():
++            continue
++        if normalized["role"] == "assistant" and not _has_valid_tool_call(normalized["content"]):
++            continue
++        if not _is_duplicate(canonical, normalized):
++            canonical.append(normalized)
++    session["canonical_messages"] = canonical
++    return [{"role": "system", "content": system_prompt()}] + canonical
++
++
++def _render_ids(messages: List[Dict[str, str]]) -> List[int]:
++    tokenizer = get_tokenizer()
++    encoded = tokenizer.apply_chat_template(
++        messages,
++        tokenize=True,
++        add_generation_prompt=True,
++    )
++    if hasattr(encoded, "input_ids"):
++        encoded = encoded.input_ids
++    elif isinstance(encoded, dict):
++        encoded = encoded.get("input_ids") or encoded.get("token_ids") or []
++    if isinstance(encoded, list) and encoded and isinstance(encoded[0], list):
++        encoded = encoded[0]
++    return [int(item) for item in encoded]
++
++
++def _fit_messages(messages: List[Dict[str, str]], cfg: Dict[str, Any]) -> List[Dict[str, str]]:
++    max_model_len = int(cfg.get("max_model_len") or 16384)
++    max_tokens = int(cfg.get("max_tokens") or 4096)
++    limit = max(512, max_model_len - max_tokens - 64)
++    try:
++        prompt_ids = _render_ids(messages)
++    except Exception:
++        return messages
++    if len(prompt_ids) <= limit:
++        return messages
++
++    system = [item for item in messages if item.get("role") == "system"]
++    rest = [item for item in messages if item.get("role") != "system"]
++    head = rest[:1]
++    tail = rest[1:]
++    while tail:
++        candidate = system + head + tail
++        try:
++            candidate_ids = _render_ids(candidate)
++        except Exception:
++            break
++        if len(candidate_ids) <= limit:
++            return candidate
++        tail = tail[1:]
++    return system + head
++
++
++def _text_prompt(messages: List[Dict[str, str]]) -> str:
++    return "\n".join(f"{item['role']}: {item['content']}" for item in messages)
++
++
++def _extract_token_ids(value: Any) -> List[int]:
++    if hasattr(value, "input_ids"):
++        value = value.input_ids
++    if isinstance(value, dict):
++        value = value.get("input_ids") or value.get("token_ids") or []
++    if not isinstance(value, list):
++        return []
++    if value and isinstance(value[0], list):
++        value = value[0]
++    result: List[int] = []
++    for item in value:
++        try:
++            result.append(int(item))
++        except (TypeError, ValueError):
++            continue
++    return result
++
++
++def _extract_logprobs(value: Any) -> List[float]:
++    if not isinstance(value, dict):
++        return []
++    if isinstance(value.get("token_logprobs"), list):
++        return [float(item) if item is not None else 0.0 for item in value["token_logprobs"]]
++    if isinstance(value.get("content"), list):
++        result: List[float] = []
++        for item in value["content"]:
++            if isinstance(item, dict):
++                result.append(float(item.get("logprob") or 0.0))
++        return result
++    return []
++
++
++async def _call_vllm(
++    endpoint: str,
++    messages: List[Dict[str, str]],
++    cfg: Dict[str, Any],
++    timeout: float,
++) -> Dict[str, Any]:
++    messages = _fit_messages(messages, cfg)
++    prompt_ids = _render_ids(messages)
++    max_tokens = int(cfg.get("max_tokens") or 4096)
++    max_model_len = int(cfg.get("max_model_len") or 16384)
++    max_tokens = max(1, min(max_tokens, max_model_len - len(prompt_ids) - 64))
++    body = {
++        "prompt": prompt_ids,
++        "max_tokens": max_tokens,
++        "temperature": 0.7,
++        "top_p": 0.9,
++        "logprobs": 1,
++        "return_token_ids": True,
++        "stop": ["<|im_end|>"],
++    }
++    async with httpx.AsyncClient() as client:
++        response = await client.post(endpoint, json=body, timeout=timeout)
++    if response.status_code != 200:
++        raise RuntimeError(f"backend_http_{response.status_code}: {response.text[:500]}")
++    data = response.json()
++    choices = data.get("choices") or [{}]
++    choice = choices[0] if choices else {}
++    text = str(choice.get("text") or "")
++    response_ids = _extract_token_ids(data.get("token_ids")) or _extract_token_ids(choice.get("token_ids"))
++    prompt_token_ids = _extract_token_ids(data.get("prompt_token_ids")) or prompt_ids
++    logprobs = _extract_logprobs(choice.get("logprobs"))
++    return {
++        "text": text,
++        "prompt_token_ids": prompt_token_ids,
++        "response_token_ids": response_ids,
++        "response_logprobs": logprobs,
++        "protocol": "vllm_completions",
++        "trajectory_level": "token" if response_ids else "text",
++    }
++
++
++async def _call_openai_completions(
++    endpoint: str,
++    messages: List[Dict[str, str]],
++    cfg: Dict[str, Any],
++    timeout: float,
++    model_name: str,
++) -> Dict[str, Any]:
++    body: Dict[str, Any] = {
++        "prompt": _text_prompt(messages),
++        "max_tokens": int(cfg.get("max_tokens") or 4096),
++        "temperature": 0.7,
++    }
++    if model_name:
++        body["model"] = model_name
++    async with httpx.AsyncClient() as client:
++        response = await client.post(endpoint, json=body, timeout=timeout)
++    if response.status_code != 200:
++        raise RuntimeError(f"backend_http_{response.status_code}: {response.text[:500]}")
++    data = response.json()
++    choices = data.get("choices") or [{}]
++    choice = choices[0] if choices else {}
++    return {
++        "text": str(choice.get("text") or ""),
++        "prompt_token_ids": [],
++        "response_token_ids": [],
++        "response_logprobs": [],
++        "protocol": "openai_completions",
++        "trajectory_level": "text",
++    }
++
++
++async def _call_openai_chat(
++    endpoint: str,
++    messages: List[Dict[str, str]],
++    cfg: Dict[str, Any],
++    timeout: float,
++    model_name: str,
++) -> Dict[str, Any]:
++    body: Dict[str, Any] = {
++        "messages": messages,
++        "max_tokens": int(cfg.get("max_tokens") or 4096),
++        "temperature": 0.7,
++    }
++    if model_name:
++        body["model"] = model_name
++    async with httpx.AsyncClient() as client:
++        response = await client.post(endpoint, json=body, timeout=timeout)
++    if response.status_code != 200:
++        raise RuntimeError(f"backend_http_{response.status_code}: {response.text[:500]}")
++    data = response.json()
++    choices = data.get("choices") or [{}]
++    choice = choices[0] if choices else {}
++    message = choice.get("message") if isinstance(choice, dict) else None
++    content = text_content(message) if isinstance(message, dict) else ""
++    return {
++        "text": content,
++        "prompt_token_ids": [],
++        "response_token_ids": [],
++        "response_logprobs": [],
++        "protocol": "openai_chat",
++        "trajectory_level": "text",
++    }
++
++
++async def _fake_stream(text: str, message_id: str, created: int, model: str) -> AsyncGenerator[str, None]:
++    for start in range(0, len(text), 512):
++        chunk = text[start:start + 512]
++        payload = {
++            "id": message_id,
++            "object": "chat.completion.chunk",
++            "created": created,
++            "model": model,
++            "choices": [{"index": 0, "delta": {"content": chunk}, "finish_reason": None}],
++        }
++        yield f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
++    final = {
++        "id": message_id,
++        "object": "chat.completion.chunk",
++        "created": created,
++        "model": model,
++        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
++        "usage": {
++            "prompt_tokens": 0,
++            "completion_tokens": len(text),
++            "total_tokens": len(text),
++        },
++    }
++    yield f"data: {json.dumps(final, ensure_ascii=False)}\n\n"
++    yield "data: [DONE]\n\n"
++
++
++@app.get("/health")
++async def health() -> Dict[str, Any]:
++    cfg = load_runtime()
++    endpoint = str(cfg.get("model_endpoint_url") or "")
++    cached = detect.cached_protocol(endpoint) or {}
++    return {
++        "status": "ok",
++        "pid": __import__("os").getpid(),
++        "config_hash": cfg.get("config_hash"),
++        "model_endpoint_url": endpoint,
++        "protocol": cached.get("protocol", "pending"),
++        "protocol_detected": bool(cached),
++        "model_name": cached.get("model_name", ""),
++        "trajectory_level": cached.get("trajectory_level", "pending"),
++    }
++
++
++@app.post("/ai-code/code/generate/v3")
++async def generate_v3(request: GenerateRequest, req: Request):
++    session_id = req.headers.get("session-id") or "default"
++    cfg = load_runtime()
++    endpoint = str(cfg.get("model_endpoint_url") or "").strip()
++    if not endpoint:
++        raise HTTPException(status_code=500, detail="model_endpoint_url_missing")
++    timeout = float(cfg.get("backend_timeout") or 300)
++
++    try:
++        protocol = await detect.detect_protocol(endpoint, min(timeout, 60.0))
++    except detect.ProtocolDetectionError as exc:
++        return JSONResponse(
++            status_code=502,
++            content={
++                "error": {
++                    "code": "backend_protocol_detection_failed",
++                    "message": "无法识别模型后端协议",
++                    "endpoint": exc.endpoint,
++                    "attempts": exc.attempts,
++                }
++            },
++        )
++
++    session = sessions.get_session(session_id)
++    async with session["lock"]:
++        sessions.set_protocol(session, protocol["protocol"], protocol["trajectory_level"])
++        sessions.mark_running(session)
++        messages = _merge_messages(session, request.messages)
++        try:
++            if protocol["protocol"] == "vllm_completions":
++                result = await _call_vllm(endpoint, messages, cfg, timeout)
++            elif protocol["protocol"] == "openai_completions":
++                result = await _call_openai_completions(
++                    endpoint, messages, cfg, timeout, protocol.get("model_name", "")
++                )
++            else:
++                result = await _call_openai_chat(
++                    endpoint, messages, cfg, timeout, protocol.get("model_name", "")
++                )
++        except Exception as exc:
++            detect.clear_protocol(endpoint)
++            sessions.finish(session, "error", "backend_error")
++            return JSONResponse(
++                status_code=502,
++                content={
++                    "error": {
++                        "code": "backend_call_failed",
++                        "protocol": protocol["protocol"],
++                        "endpoint": endpoint,
++                        "detail": str(exc)[:1000],
++                    }
++                },
++            )
++
++        text = str(result.get("text") or "")
++        sessions.append_turn(
++            session,
++            result.get("prompt_token_ids") or [],
++            result.get("response_token_ids") or [],
++            result.get("response_logprobs") or [],
++            text,
++            str(result.get("protocol") or protocol["protocol"]),
++            str(result.get("trajectory_level") or protocol["trajectory_level"]),
++            keep_assistant=_has_valid_tool_call(text),
++        )
++        end_tool = _end_tool(text)
++        # attempt_completion is only a model-level marker. The plugin still
++        # emits completion_result and waits for confirmation. GUI owns the
++        # terminal finish state, so never finish the session here.
++        sessions.finish(session, "running", end_tool)
++
++    message_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
++    created = int(time.time())
++    return StreamingResponse(
++        _fake_stream(text, message_id, created, protocol.get("model_name") or "devagent"),
++        media_type="text/event-stream",
++    )
+diff --git a/dev_agent/image/devagent_gateway/detect.py b/dev_agent/image/devagent_gateway/detect.py
+new file mode 100644
+index 0000000..e38f10a
+--- /dev/null
++++ b/dev_agent/image/devagent_gateway/detect.py
+@@ -0,0 +1,182 @@
++from __future__ import annotations
++
++import asyncio
++import time
++from typing import Any, Dict, List
++from urllib.parse import urlsplit, urlunsplit
++
++import httpx
++
++_PROTOCOL_CACHE: Dict[str, Dict[str, Any]] = {}
++_LOCKS: Dict[str, asyncio.Lock] = {}
++
++
++class ProtocolDetectionError(RuntimeError):
++    def __init__(self, endpoint: str, attempts: List[Dict[str, Any]]):
++        super().__init__("backend_protocol_detection_failed")
++        self.endpoint = endpoint
++        self.attempts = attempts
++
++
++def _model_list_url(endpoint: str) -> str:
++    parts = urlsplit(endpoint)
++    path = parts.path.rstrip("/")
++    if "/v1/" in path:
++        path = path.split("/v1/", 1)[0] + "/v1/models"
++    else:
++        path = "/v1/models"
++    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
++
++
++def _attempt(protocol: str, status: int | None, detail: str) -> Dict[str, Any]:
++    return {"protocol": protocol, "status": status, "detail": detail[:500]}
++
++
++async def _fetch_model_name(client: httpx.AsyncClient, endpoint: str, timeout: float) -> str:
++    try:
++        response = await client.get(_model_list_url(endpoint), timeout=timeout)
++        if response.status_code != 200:
++            return ""
++        data = response.json()
++        items = data.get("data") if isinstance(data, dict) else None
++        if isinstance(items, list) and items:
++            return str(items[0].get("id") or "")
++    except Exception:
++        return ""
++    return ""
++
++
++def _vllm_has_tokens(data: Any) -> bool:
++    if not isinstance(data, dict):
++        return False
++    if data.get("prompt_token_ids"):
++        return True
++    if data.get("token_ids"):
++        return True
++    choices = data.get("choices")
++    if isinstance(choices, list) and choices:
++        choice = choices[0]
++        return isinstance(choice, dict) and bool(choice.get("token_ids"))
++    return False
++
++
++def _has_text(data: Any, key: str) -> bool:
++    if not isinstance(data, dict):
++        return False
++    choices = data.get("choices")
++    if not isinstance(choices, list) or not choices:
++        return False
++    choice = choices[0]
++    if not isinstance(choice, dict):
++        return False
++    if key == "message":
++        message = choice.get("message")
++        return isinstance(message, dict) and message.get("content") is not None
++    return choice.get("text") is not None
++
++
++async def _probe(endpoint: str, timeout: float) -> Dict[str, Any]:
++    attempts: List[Dict[str, Any]] = []
++    async with httpx.AsyncClient() as client:
++        try:
++            response = await client.post(
++                endpoint,
++                json={
++                    "prompt": "ping",
++                    "max_tokens": 1,
++                    "temperature": 0,
++                    "logprobs": 1,
++                    "return_token_ids": True,
++                },
++                timeout=timeout,
++            )
++            detail = response.text[:500]
++            if response.status_code == 200:
++                data = response.json()
++                if _vllm_has_tokens(data):
++                    return {
++                        "protocol": "vllm_completions",
++                        "trajectory_level": "token",
++                        "model_name": str(data.get("model") or ""),
++                        "detected_at": time.time(),
++                        "attempts": attempts,
++                    }
++                attempts.append(_attempt("vllm_completions", 200, "response has no token ids"))
++            else:
++                attempts.append(_attempt("vllm_completions", response.status_code, detail))
++        except Exception as exc:
++            attempts.append(_attempt("vllm_completions", None, str(exc)))
++
++        try:
++            response = await client.post(
++                endpoint,
++                json={"prompt": "ping", "max_tokens": 1, "temperature": 0},
++                timeout=timeout,
++            )
++            detail = response.text[:500]
++            if response.status_code == 200:
++                data = response.json()
++                if _has_text(data, "text"):
++                    return {
++                        "protocol": "openai_completions",
++                        "trajectory_level": "text",
++                        "model_name": str(data.get("model") or ""),
++                        "detected_at": time.time(),
++                        "attempts": attempts,
++                    }
++                attempts.append(_attempt("openai_completions", 200, "response has no choices[0].text"))
++            else:
++                attempts.append(_attempt("openai_completions", response.status_code, detail))
++        except Exception as exc:
++            attempts.append(_attempt("openai_completions", None, str(exc)))
++
++        model_name = await _fetch_model_name(client, endpoint, timeout)
++        body: Dict[str, Any] = {
++            "messages": [{"role": "user", "content": "ping"}],
++            "max_tokens": 1,
++            "temperature": 0,
++        }
++        if model_name:
++            body["model"] = model_name
++        try:
++            response = await client.post(endpoint, json=body, timeout=timeout)
++            detail = response.text[:500]
++            if response.status_code == 200:
++                data = response.json()
++                if _has_text(data, "message"):
++                    return {
++                        "protocol": "openai_chat",
++                        "trajectory_level": "text",
++                        "model_name": str(data.get("model") or model_name),
++                        "detected_at": time.time(),
++                        "attempts": attempts,
++                    }
++                attempts.append(_attempt("openai_chat", 200, "response has no message content"))
++            else:
++                attempts.append(_attempt("openai_chat", response.status_code, detail))
++        except Exception as exc:
++            attempts.append(_attempt("openai_chat", None, str(exc)))
++
++    raise ProtocolDetectionError(endpoint, attempts)
++
++
++async def detect_protocol(endpoint: str, timeout: float) -> Dict[str, Any]:
++    cached = _PROTOCOL_CACHE.get(endpoint)
++    if cached:
++        return cached
++    lock = _LOCKS.setdefault(endpoint, asyncio.Lock())
++    async with lock:
++        cached = _PROTOCOL_CACHE.get(endpoint)
++        if cached:
++            return cached
++        result = await _probe(endpoint, timeout)
++        _PROTOCOL_CACHE[endpoint] = result
++        return result
++
++
++def cached_protocol(endpoint: str) -> Dict[str, Any] | None:
++    return _PROTOCOL_CACHE.get(endpoint)
++
++
++def clear_protocol(endpoint: str) -> None:
++    _PROTOCOL_CACHE.pop(endpoint, None)
+diff --git a/dev_agent/image/devagent_gateway/runtime.py b/dev_agent/image/devagent_gateway/runtime.py
+new file mode 100644
+index 0000000..329b52f
+--- /dev/null
++++ b/dev_agent/image/devagent_gateway/runtime.py
+@@ -0,0 +1,75 @@
++from __future__ import annotations
++
++import json
++import os
++from pathlib import Path
++from typing import Any, Dict, List
++
++RUNTIME_CONFIG = Path(
++    os.environ.get("DEVAGENT_GATEWAY_CONFIG", "/var/lib/devagent/gateway.runtime.json")
++)
++DEFAULT_SYSTEM_PROMPT = (
++    "You are DevAgent in /testbed. Use exactly one tool per message; output only the XML tool call.\n"
++    "Paths are relative to /testbed. Search/read before editing. Never edit tests.\n"
++    "Run targeted tests and fix failures before attempt_completion. Do not ask the user."
++)
++
++_TOKENIZER = None
++_SYSTEM_PROMPT: str | None = None
++
++
++def load_runtime() -> Dict[str, Any]:
++    if not RUNTIME_CONFIG.exists():
++        raise RuntimeError(f"gateway_runtime_config_missing: {RUNTIME_CONFIG}")
++    return json.loads(RUNTIME_CONFIG.read_text(encoding="utf-8"))
++
++
++def system_prompt() -> str:
++    global _SYSTEM_PROMPT
++    if _SYSTEM_PROMPT is not None:
++        return _SYSTEM_PROMPT
++    cfg = load_runtime()
++    path = Path(str(cfg.get("system_prompt_file") or ""))
++    if path.exists():
++        _SYSTEM_PROMPT = path.read_text(encoding="utf-8").strip()
++    else:
++        _SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
++    return _SYSTEM_PROMPT
++
++
++def get_tokenizer():
++    global _TOKENIZER
++    if _TOKENIZER is not None:
++        return _TOKENIZER
++    cfg = load_runtime()
++    path = str(cfg.get("tokenizer_path") or "").strip()
++    if not path:
++        raise RuntimeError("gateway_tokenizer_path_missing")
++    from transformers import AutoTokenizer
++
++    _TOKENIZER = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
++    return _TOKENIZER
++
++
++def text_content(message: Dict[str, Any]) -> str:
++    content = message.get("content")
++    if isinstance(content, str):
++        return content
++    if isinstance(content, list):
++        parts: List[str] = []
++        for item in content:
++            if isinstance(item, str):
++                parts.append(item)
++            elif isinstance(item, dict):
++                value = item.get("text")
++                if value is None:
++                    value = item.get("content")
++                if value is not None:
++                    parts.append(str(value))
++        return "\n".join(parts)
++    return "" if content is None else str(content)
++
++
++def normalize_message(message: Dict[str, Any]) -> Dict[str, str]:
++    role = str(message.get("role") or "user")
++    return {"role": role, "content": text_content(message)}
+diff --git a/dev_agent/image/devagent_gateway/sessions.py b/dev_agent/image/devagent_gateway/sessions.py
+new file mode 100644
+index 0000000..1c1e005
+--- /dev/null
++++ b/dev_agent/image/devagent_gateway/sessions.py
+@@ -0,0 +1,157 @@
++from __future__ import annotations
++
++import asyncio
++import json
++import time
++from pathlib import Path
++from typing import Any, Dict, List
++
++from .runtime import load_runtime
++
++_SESSIONS: Dict[str, Dict[str, Any]] = {}
++
++
++def trace_root() -> Path:
++    return Path(str(load_runtime().get("trace_dir") or "/var/lib/devagent/gateway-trace"))
++
++
++def session_dir(session_id: str) -> Path:
++    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in session_id) or "default"
++    return trace_root() / safe
++
++
++def get_session(session_id: str) -> Dict[str, Any]:
++    if session_id not in _SESSIONS:
++        _SESSIONS[session_id] = {
++            "session_id": session_id,
++            "canonical_messages": [],
++            "turn": 0,
++            "lock": asyncio.Lock(),
++            "status": "running",
++            "step_end_tool": None,
++            "protocol": "pending",
