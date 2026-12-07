@@ -1,0 +1,65 @@
+diff --git a/tests/ut/ops/test_rotary_embedding.py b/tests/ut/ops/test_rotary_embedding.py
+index dec9b03f8..a03d59bbc 100644
+--- a/tests/ut/ops/test_rotary_embedding.py
++++ b/tests/ut/ops/test_rotary_embedding.py
+@@ -72,6 +72,33 @@ def check_parent_init_signature_has_not_changed(parent_func, child_func, allowed
+ 
+ 
+ class TestRopeForwardOOT:
++    @patch("vllm_ascend.ops.rotary_embedding.rope_forward_triton", create=True)
++    def test_flat_single_token_infers_one_token_from_head_width(
++        self, mock_rope_triton
++    ):
++        positions = torch.tensor([0], dtype=torch.long)
++        query = torch.empty(NUM_HEADS * HEAD_SIZE, dtype=torch.bfloat16)
++        key = torch.empty(NUM_HEADS * HEAD_SIZE, dtype=torch.bfloat16)
++        cos_sin_cache = torch.empty(MAX_POS, ROTARY_DIM, dtype=torch.bfloat16)
++        mock_rope_triton.return_value = query, key
++
++        with patch("vllm_ascend.ops.rotary_embedding.HAS_TRITON", True):
++            query_out, key_out = rope_forward_oot(
++                positions,
++                query,
++                key,
++                cos_sin_cache,
++                HEAD_SIZE,
++                ROTARY_DIM,
++                True,
++            )
++
++        query_arg, key_arg = mock_rope_triton.call_args.args
++        assert query_arg.shape == (1, NUM_HEADS, HEAD_SIZE)
++        assert key_arg.shape == (1, NUM_HEADS, HEAD_SIZE)
++        assert query_out.shape == query.shape
++        assert key_out.shape == key.shape
++
+     @patch("vllm_ascend.ops.rotary_embedding.rope_forward_triton", create=True)
+     def test_fp8_dispatch_preserves_index_head_inference(self, mock_rope_triton):
+         positions = torch.arange(SEQ_LEN, dtype=torch.long)
+diff --git a/vllm_ascend/ops/rotary_embedding.py b/vllm_ascend/ops/rotary_embedding.py
+index 5b7b4a936..daacdcd05 100644
+--- a/vllm_ascend/ops/rotary_embedding.py
++++ b/vllm_ascend/ops/rotary_embedding.py
+@@ -214,7 +214,21 @@ def rope_forward_oot(
+     if out_dtype is not None and out_dtype != torch.float8_e4m3fn:
+         raise NotImplementedError(f"Unsupported RoPE output dtype: {out_dtype}")
+     if HAS_TRITON:
+-        num_tokens = query.shape[0]
++        # Draft models may flatten a [tokens, heads, head_size] query into a
++        # [tokens, heads*head_size] row before RoPE. Derive the token count
++        # from the invariant head width instead of treating the 3-D first
++        # dimension as the count.
++        heads_per_token = query.shape[-2] if query.ndim >= 3 else 1
++        token_width = query.shape[-1] * heads_per_token
++        num_tokens = query.numel() // token_width
++        logger.info_once(
++            "Ascend RoPE token count: query_shape=%s key_shape=%s "
++            "positions_shape=%s num_tokens=%d",
++            tuple(query.shape),
++            tuple(key.shape),
++            tuple(positions.shape),
++            num_tokens,
++        )
+         if out_dtype == torch.float8_e4m3fn:
+             query_width = query.numel() // num_tokens
+             key_width = key.numel() // num_tokens
